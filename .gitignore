@@ -1,3 +1,6 @@
 *.rej
 *.orig
 *.o
+.lake/
+dwm
+transient
