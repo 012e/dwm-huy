@@ -220,6 +220,16 @@ private def testSizeHintsAndLayouts : IO Unit := do
   let bareClient : Client := { win := 4, x := 0, y := 20, w := 100, h := 100, bw := 1 }
   let (_, _, _, fw, fh) := Pure.applySizeHintsPure bareClient testMon 1920 1080 24 false true 0 20 0 (-10) false
   assertEq "applySizeHints bh floor" (fw, fh) (24, 24)
+  -- Extreme tiny aspect ratio still guarantees w >= 1 and h >= 1
+  let tinyAspectClient : Client := { win := 6, x := 0, y := 20, w := 50, h := 50, bw := 1, mina := 0.0001, maxa := 0.0001 }
+  let (_, _, _, taw, tah) := Pure.applySizeHintsPure tinyAspectClient testMon 1920 1080 20 true true 0 20 50 50 false
+  assertTrue "applySizeHints tiny aspect positive dims" (taw >= 1 && tah >= 1)
+  -- floatToNonnegInt edge cases: negative, NaN, Inf, huge
+  assertEq "floatToNonnegInt neg" (Util.floatToNonnegInt (-42.5)) 0
+  assertEq "floatToNonnegInt nan" (Util.floatToNonnegInt (0.0 / 0.0)) 0
+  assertEq "floatToNonnegInt inf" (Util.floatToNonnegInt (1.0 / 0.0)) 0
+  assertEq "floatToNonnegInt huge" (Util.floatToNonnegInt 1.0e30) 2147483647
+  assertEq "floatToNonnegInt normal" (Util.floatToNonnegInt 123.9) 123
 
   -- 6. Edge clamping: interact vs non-interact and floatborderpx
   let floatClient : Client := {
@@ -358,6 +368,9 @@ private def testRulesMonitorsAndPertag : IO Unit := do
   assertEq "pertagOnToggleView from curTag=0" tvFromAll.curTag 4
   let tvSpOnly := Pure.pertagOnToggleView pt1 (Config.spTag 0) 10
   assertEq "pertagOnToggleView scratchpad-only stays in bounds" tvSpOnly.curTag 0
+  let allRegular : UInt32 := ((1 : UInt32) <<< 10) - 1
+  let tvAllRegular := Pure.pertagOnToggleView pt1 allRegular 10
+  assertEq "pertagOnToggleView all regular tags -> curTag 0" tvAllRegular.curTag 0
 
   -- Modifier mask & Xinerama dedup
   let nl := X11.Mod2Mask

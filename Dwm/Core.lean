@@ -176,11 +176,27 @@ def resizeBarWin (monId : MonId) : DwmM Unit := do
 def effectiveBorderWidth (c : Client) : Int :=
   c.effectiveBorderWidth
 
-def configure (c : Client) : DwmM Unit := do
+def actualBorderWidth (c : Client) : DwmM Int := do
+  let st ← get
+  let bwInit := effectiveBorderWidth c
+  match st.mons[c.mon]? with
+  | none => return bwInit
+  | some m =>
+    if !m.clients.contains c.win then return bwInit
+    let tiled := nextTiled m m.clients st.clients
+    let isSingleTiled := tiled == [c.win]
+    let (_, _, rbw) := Pure.computeNoBorder isSingleTiled m.curLayout c.isfullscreen c.isfloating c.w c.h bwInit
+    return rbw
+
+def configureWithBw (c : Client) (bw : Int) : DwmM Unit := do
   let st ← get
   X11.sendConfigureEvent st.dpy c.win
     (Int32.ofInt c.x) (Int32.ofInt c.y)
-    (Int32.ofInt c.w) (Int32.ofInt c.h) (Int32.ofInt (effectiveBorderWidth c))
+    (Int32.ofInt c.w) (Int32.ofInt c.h) (Int32.ofInt bw)
+
+def configure (c : Client) : DwmM Unit := do
+  let bw ← actualBorderWidth c
+  configureWithBw c bw
 
 def readSizeHints (dpy : X11.Display) (win : X11.Window) (c : Client) : IO Client := do
   let sh ← X11.getWMNormalHints dpy win
@@ -235,7 +251,7 @@ def applySizeHints (win : X11.Window) (x y w h : Int) (interact : Bool) :
   let some m := st.mons[c.mon]? | return (false, x, y, w, h)
   return Pure.applySizeHintsPure c m st.sw st.sh st.bh Config.resizehints m.curLayout.hasArrange x y w h interact
 
-def resizeClient (win : X11.Window) (x y w h : Int) : DwmM Unit := do
+def resizeClient (win : X11.Window) (x y w h : Int) (preserveOld : Bool := false) : DwmM Unit := do
   let st ← get
   let some c0 := st.clients[win]? | return
   let some m := st.mons[c0.mon]? | return
@@ -246,17 +262,17 @@ def resizeClient (win : X11.Window) (x y w h : Int) : DwmM Unit := do
   let (rw, rh, rbw) := Pure.computeNoBorder isSingleTiled layoutKind c0.isfullscreen c0.isfloating w h bwInit
   modifyClient win fun c => {
     c with
-    oldx := c.x, x := x
-    oldy := c.y, y := y
-    oldw := c.w, w := rw
-    oldh := c.h, h := rh
+    oldx := if preserveOld then c.oldx else c.x, x := x
+    oldy := if preserveOld then c.oldy else c.y, y := y
+    oldw := if preserveOld then c.oldw else c.w, w := rw
+    oldh := if preserveOld then c.oldh else c.h, h := rh
   }
   let mask := X11.CWX ||| X11.CWY ||| X11.CWWidth ||| X11.CWHeight ||| X11.CWBorderWidth
   X11.configureWindow st.dpy win mask
     (Int32.ofInt x) (Int32.ofInt y) (Int32.ofInt rw) (Int32.ofInt rh) (Int32.ofInt rbw)
     X11.noneWin 0
   if let some c1 ← getClient? win then
-    configure c1
+    configureWithBw c1 rbw
   X11.sync st.dpy false
 
 def resize (win : X11.Window) (x y w h : Int) (interact : Bool) : DwmM Unit := do
@@ -292,6 +308,7 @@ def drawBar (monId : MonId) : DwmM Unit := do
       if c.isurgent then
         urg := urg ||| c.tags
 
+  let selWin := (← getSelMon?).bind (·.sel)
   let mut x : Int := 0
   for h : i in [0:Config.tags.size] do
     let bit := (1 : UInt32) <<< i.toUInt32
@@ -304,7 +321,6 @@ def drawBar (monId : MonId) : DwmM Unit := do
     let isUrg := (urg &&& bit) != 0
     let _ ← Drw.text st.drw x 0 w.toNat st.bh.toNat (st.lrpad / 2).toNat tagName isUrg
     let mut indn : Int := 0
-    let selWin := (← getSelMon?).bind (·.sel)
     for cw in m.clients do
       if let some c := st.clients[cw]? then
         if (c.tags &&& bit) != 0 then
@@ -405,7 +421,7 @@ def tileMon (monId : MonId) : DwmM Unit := do
   if n == 0 then return
   let mw : Int :=
     if n > m.nmaster then
-      if m.nmaster > 0 then Int.ofNat (Float.ofInt m.ww * m.mfact).toUInt64.toNat else 0
+      if m.nmaster > 0 then Util.floatToNonnegInt (Float.ofInt m.ww * m.mfact) else 0
     else m.ww
   let mut my : Int := 0
   let mut ty : Int := 0
@@ -627,9 +643,15 @@ def setFullscreen (win : X11.Window) (fs : Bool) : DwmM Unit := do
 
 def updateTitle (win : X11.Window) : DwmM Unit := do
   let st ← get
+  let netName ← X11.getTextProp st.dpy win st.netatoms.wmName
   let name ←
-    match ← X11.getTextProp st.dpy win st.netatoms.wmName with
-    | some s => pure s
+    match netName with
+    | some s =>
+      if !s.isEmpty then pure s
+      else
+        match ← X11.getTextProp st.dpy win X11.XA_WM_NAME with
+        | some s2 => pure s2
+        | none => pure ""
     | none =>
       match ← X11.getTextProp st.dpy win X11.XA_WM_NAME with
       | some s => pure s
@@ -817,7 +839,7 @@ def sendMon (win : X11.Window) (targetMon : MonId) : DwmM Unit := do
   attach win targetMon
   attachStack win targetMon
   if c.isfullscreen then
-    resizeClient win tm.mx tm.my tm.mw tm.mh
+    resizeClient win tm.mx tm.my tm.mw tm.mh (preserveOld := true)
   focus none
   arrange none
 
@@ -829,7 +851,7 @@ def updateSystrayIconGeom (win : X11.Window) (w h : Int) : DwmM Unit := do
   let mut nw :=
     if w == h then bh
     else if h == bh then w
-    else if h != 0 then Int.ofNat (Float.ofInt bh * (Float.ofInt w / Float.ofInt h)).toUInt64.toNat
+    else if h != 0 then Util.floatToNonnegInt (Float.ofInt bh * (Float.ofInt w / Float.ofInt h))
     else bh
   let mut nh := bh
   let (_, _, _, hw, hh) := Pure.applySizeHintsPure ic0 m st.sw st.sh st.bh
@@ -837,7 +859,7 @@ def updateSystrayIconGeom (win : X11.Window) (w h : Int) : DwmM Unit := do
   nw := hw
   nh := hh
   if nh > bh then
-    nw := if nw == nh then bh else if nh != 0 then Int.ofNat (Float.ofInt bh * (Float.ofInt nw / Float.ofInt nh)).toUInt64.toNat else bh
+    nw := if nw == nh then bh else if nh != 0 then Util.floatToNonnegInt (Float.ofInt bh * (Float.ofInt nw / Float.ofInt nh)) else bh
     nh := bh
   nw := Util.maxInt 1 nw
   nh := Util.maxInt 1 nh
@@ -945,7 +967,7 @@ def updateBars : DwmM Unit := do
     let some m ← getMon? mid | continue
     if m.barwin != X11.noneWin then continue
     let mut w := m.ww
-    if Config.showsystray && stMon? == some mid then
+    if Config.showsystray && stMon? == some mid && Config.systrayonleft == 0 then
       let stw ← getSystrayWidth
       w := w - stw
     let rw := Util.maxInt 1 w
@@ -962,9 +984,14 @@ def updateBars : DwmM Unit := do
 def updateGeom : DwmM Bool := do
   let st ← get
   let mut dirty := false
-  match ← X11.xineramaQueryScreens st.dpy with
-  | some rawRects =>
-    let rects := Pure.uniqueRects rawRects
+  let xineramaRects? ← do
+    match ← X11.xineramaQueryScreens st.dpy with
+    | some rawRects =>
+      let rects := (Pure.uniqueRects rawRects).filter fun r => r.w > 0 && r.h > 0
+      pure (if rects.isEmpty then none else some rects)
+    | none => pure none
+  match xineramaRects? with
+  | some rects =>
     let nn := rects.size
     let n := st.mons.size
     if nn > n then
@@ -1039,6 +1066,19 @@ def updateGeom : DwmM Bool := do
     let wm ← winToMon (← get).root
     modify fun s => { s with selmon := wm }
   return dirty
+
+private def toggleFloatingWin (win : X11.Window) : DwmM Unit := do
+  let st ← get
+  let some c := st.clients[win]? | return
+  if c.isfullscreen then return
+  let oldEffBw := c.effectiveBorderWidth
+  let newF := !c.isfloating || c.isfixed
+  modifyClient win fun cl => { cl with isfloating := newF }
+  if let some c' ← getClient? win then
+    if newF || c'.effectiveBorderWidth != oldEffBw then
+      let (_, nx, ny, nw, nh) ← applySizeHints win c'.x c'.y c'.w c'.h false
+      resizeClient win nx ny nw nh
+  arrange (some c.mon)
 
 mutual
 
@@ -1225,14 +1265,7 @@ partial def runAction (act : Action) (tagArg? : Option UInt32 := none) : DwmM Un
   | .toggleFloating =>
     let some m := st.mons[st.selmon]? | return
     let some selWin := m.sel | return
-    let some c := st.clients[selWin]? | return
-    if c.isfullscreen then return
-    let newF := !c.isfloating || c.isfixed
-    modifyClient selWin fun cl => { cl with isfloating := newF }
-    if newF then
-      let (_, nx, ny, nw, nh) ← applySizeHints selWin c.x c.y c.w c.h false
-      resizeClient selWin nx ny nw nh
-    arrange (some st.selmon)
+    toggleFloatingWin selWin
   | .toggleFullscr =>
     let some m := st.mons[st.selmon]? | return
     if let some selWin := m.sel then
@@ -1302,7 +1335,7 @@ partial def runAction (act : Action) (tagArg? : Option UInt32 := none) : DwmM Un
         let ltHasArrange := sm.curLayout.hasArrange
         if !c.isfloating && ltHasArrange &&
             (Int.natAbs (nx - c.x) > Config.snap.toNat || Int.natAbs (ny - c.y) > Config.snap.toNat) then
-          runAction .toggleFloating
+          toggleFloatingWin selWin
         let some cNow ← getClient? selWin | break
         if !ltHasArrange || cNow.isfloating then
           resize selWin nx ny cNow.w cNow.h true
@@ -1312,6 +1345,8 @@ partial def runAction (act : Action) (tagArg? : Option UInt32 := none) : DwmM Un
       let targetMon ← rectToMon cEnd.x cEnd.y cEnd.w cEnd.h
       if targetMon != (← get).selmon then
         sendMon selWin targetMon
+        if let some oldSm ← getSelMon? then
+          unfocus oldSm.sel false
         modify fun s => { s with selmon := targetMon }
         focus none
   | .resizeMouse =>
@@ -1348,7 +1383,7 @@ partial def runAction (act : Action) (tagArg? : Option UInt32 := none) : DwmM Un
            cm.wy + nh >= sm.wy && cm.wy + nh <= sm.wy + sm.wh then
           if !c.isfloating && ltHasArrange &&
               (Int.natAbs (nw - c.w) > Config.snap.toNat || Int.natAbs (nh - c.h) > Config.snap.toNat) then
-            runAction .toggleFloating
+            toggleFloatingWin selWin
         let some cNow ← getClient? selWin | break
         if !ltHasArrange || cNow.isfloating then
           resize selWin cNow.x cNow.y nw nh true
@@ -1362,6 +1397,8 @@ partial def runAction (act : Action) (tagArg? : Option UInt32 := none) : DwmM Un
       let targetMon ← rectToMon cEnd.x cEnd.y cEnd.w cEnd.h
       if targetMon != (← get).selmon then
         sendMon selWin targetMon
+        if let some oldSm ← getSelMon? then
+          unfocus oldSm.sel false
         modify fun s => { s with selmon := targetMon }
         focus none
   | .quit =>
@@ -1419,10 +1456,11 @@ partial def handleEvent (ev : X11.XEvent) : DwmM Unit := do
       restack st.selmon
       X11.allowEventsReplayPointer st.dpy
       click := .clientWin
-    let cleanState := Pure.cleanMask st.numlockmask state
+    let nl := (← get).numlockmask
+    let cleanState := Pure.cleanMask nl state
     for b in Config.buttons do
       if b.click == click && b.button == button &&
-          Pure.cleanMask st.numlockmask b.mask == cleanState then
+          Pure.cleanMask nl b.mask == cleanState then
         let argOpt := if click == .tagBar then some tagMaskArg else none
         runAction b.action argOpt
   | .clientMessage win msgType _ d0 d1 d2 _ _ =>
@@ -1479,7 +1517,7 @@ partial def handleEvent (ev : X11.XEvent) : DwmM Unit := do
             for cw in m.clients do
               if let some c ← getClient? cw then
                 if c.isfullscreen then
-                  resizeClient cw m.mx m.my m.mw m.mh
+                  resizeClient cw m.mx m.my m.mw m.mh (preserveOld := true)
             resizeBarWin mid
         updateSystray
         focus none
@@ -1487,11 +1525,10 @@ partial def handleEvent (ev : X11.XEvent) : DwmM Unit := do
   | .configureRequest win mask x y w h bw above detail =>
     if let some c ← winToClient win then
       if (mask &&& X11.CWBorderWidth) != 0 then
-        modifyClient win fun cl => { cl with bw := bw }
+        modifyClient win fun cl => { cl with bw := Util.maxInt 0 bw }
       else
-        let some sm ← getSelMon? | return
-        if c.isfloating || !sm.curLayout.hasArrange then
-          let some m ← getMon? c.mon | return
+        let some m ← getMon? c.mon | return
+        if !c.isfullscreen && (c.isfloating || !m.curLayout.hasArrange) then
           let mut oldx := c.oldx
           let mut oldy := c.oldy
           let mut oldw := c.oldw
@@ -1502,8 +1539,8 @@ partial def handleEvent (ev : X11.XEvent) : DwmM Unit := do
           let mut nh := c.h
           if (mask &&& X11.CWX) != 0 then oldx := c.x; nx := m.mx + x
           if (mask &&& X11.CWY) != 0 then oldy := c.y; ny := m.my + y
-          if (mask &&& X11.CWWidth) != 0 then oldw := c.w; nw := w
-          if (mask &&& X11.CWHeight) != 0 then oldh := c.h; nh := h
+          if (mask &&& X11.CWWidth) != 0 then oldw := c.w; nw := Util.maxInt 1 w
+          if (mask &&& X11.CWHeight) != 0 then oldh := c.h; nh := Util.maxInt 1 h
           let effBw := c.effectiveBorderWidth
           if (nx + nw) > m.mx + m.mw && c.isfloating then
             nx := m.mx + (m.mw / 2 - Pure.clientWidth nw effBw / 2)
@@ -1581,10 +1618,11 @@ partial def handleEvent (ev : X11.XEvent) : DwmM Unit := do
     if win != st.root then return
     let monId ← rectToMon xr yr 1 1
     if st.lastMotionMon.isSome && st.lastMotionMon != some monId then
-      if let some sm ← getSelMon? then
-        unfocus sm.sel true
-      modify fun s => { s with selmon := monId }
-      focus none
+      if monId != st.selmon then
+        if let some sm ← getSelMon? then
+          unfocus sm.sel true
+        modify fun s => { s with selmon := monId }
+        focus none
     modify fun s => { s with lastMotionMon := some monId }
   | .propertyNotify win atom propState =>
     if let some ic ← winToSystrayIcon win then
@@ -1678,7 +1716,9 @@ def cleanup : DwmM Unit := do
   runAction (.view 0xFFFFFFFF)
   let st ← get
   for mid in [0:st.mons.size] do
-    modifyMon mid fun m => m.setCurLayout .floating
+    modifyMon mid fun m => (m.setCurTagset Config.tagMask).setCurLayout .floating
+  arrange none
+  for mid in [0:(← get).mons.size] do
     if let some m ← getMon? mid then
       for sw in m.stack do
         unmanage sw false

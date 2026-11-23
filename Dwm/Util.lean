@@ -11,6 +11,13 @@ def minInt (a b : Int) : Int :=
 def betweenInt (x a b : Int) : Bool :=
   a ≤ x && x ≤ b
 
+/-- Safely convert a finite positive `Float` to a non-negative `Int`, clamped to `Int32` range.
+    Avoids C undefined behavior from `Float.toUInt64` on negative, NaN, infinite, or huge values. -/
+def floatToNonnegInt (f : Float) : Int :=
+  if !f.isFinite || f <= 0.0 then 0
+  else if f >= 2147483647.0 then 2147483647
+  else Int.ofNat f.toUInt64.toNat
+
 def die (msg : String) : IO α := do
   IO.eprintln msg
   IO.Process.exit 1

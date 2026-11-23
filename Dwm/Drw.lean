@@ -88,16 +88,22 @@ private def xfontCreate (drw : Drw) (fontname : String) : IO (Option Fnt) := do
   return some {
     xfont := xf
     pattern := some pat
-    h := asc.toInt + desc.toInt
+    h := Util.maxInt 1 (asc.toInt + desc.toInt)
     ascent := asc.toInt
   }
 
 def fontsetCreate (drw : Drw) (fontNames : Array String) : IO (Array Fnt) := do
+  let oldFonts ← drw.fonts.get
+  if !oldFonts.isEmpty then
+    fontsetFree drw.dpy oldFonts
   let mut res : Array Fnt := #[]
   for name in fontNames do
     if let some f ← xfontCreate drw name then
       res := res.push f
   drw.fonts.set res
+  drw.nomatches.set (Array.replicate 128 0)
+  drw.ellipsisWidth.set 0
+  drw.invalidWidth.set 0
   return res
 
 def clrCreate (drw : Drw) (clrname : String) : IO (X11.XftColor × X11.Pixel) := do
@@ -204,7 +210,7 @@ partial def text (drw : Drw) (x y : Int) (w h lpad : Nat) (str : String)
       drw.invalidWidth.set w0.toNat
 
   let ellipsisW ← drw.ellipsisWidth.get
-  let invalidW ← drw.invalidWidth.get
+  let mut invalidW ← drw.invalidWidth.get
   let bytes := str.toUTF8
   let mut pos : Nat := 0
   let mut usedFontIdx : Nat := 0
@@ -280,14 +286,17 @@ partial def text (drw : Drw) (x y : Int) (w h lpad : Nat) (str : String)
           let w0 ← text drw 0 0 0 0 0 "\uFFFD" false
           let wNat := w0.toNat
           drw.invalidWidth.set wNat
+          invalidW := wNat
           pure wNat
       if !render || iw < remW then
         if render then
           let _ ← text drw curX y remW h 0 "\uFFFD" invert
+        else if iw > remW then
+          overflow := true
         curX := curX + Int.ofNat iw
         remW := remW - iw
 
-    if render && overflow then
+    if render && overflow && ellipsisRemW > 0 then
       let _ ← text drw ellipsisX y ellipsisRemW h 0 "..." invert
 
     if pos >= bytes.size || overflow then
@@ -314,7 +323,7 @@ partial def text (drw : Drw) (x y : Int) (w h lpad : Nat) (str : String)
               let fbFont : Fnt := {
                 xfont := fbXf
                 pattern := none
-                h := asc.toInt + desc.toInt
+                h := Util.maxInt 1 (asc.toInt + desc.toInt)
                 ascent := asc.toInt
               }
               let newIdx := curFonts.size
@@ -327,7 +336,8 @@ partial def text (drw : Drw) (x y : Int) (w h lpad : Nat) (str : String)
           charexists := false
         else
           let slot := if nm.getD h0 0 != 0 then h1 else h0
-          drw.nomatches.set (nm.set! slot cp)
+          if hSlot : slot < nm.size then
+            drw.nomatches.set (nm.set slot cp)
           charexists := true
           usedFontIdx := 0
 

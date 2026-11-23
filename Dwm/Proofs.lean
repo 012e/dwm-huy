@@ -81,11 +81,31 @@ theorem pertagOnToggleView_in_bounds (p : Pertag) (newTagset : UInt32) (n : Nat)
     (hp : p.curTag ≤ n) :
     (Pure.pertagOnToggleView p newTagset n).curTag ≤ n := by
   unfold Pure.pertagOnToggleView
+  dsimp only
+  generalize (if (n == 0) = true then (0 : UInt32) else if n < 32 then ((1 : UInt32) <<< n.toUInt32) - 1 else 0xFFFFFFFF) = allRegularMask
   split
   · dsimp only; omega
   · split
     · dsimp only; split <;> omega
     · exact hp
+
+theorem floatToNonnegInt_nonneg (f : Float) :
+    0 ≤ Util.floatToNonnegInt f := by
+  unfold Util.floatToNonnegInt
+  split
+  · omega
+  · split
+    · omega
+    · exact Int.natCast_nonneg _
+
+theorem applySizeHintsPure_pos_dims
+    (c : Client) (mon : Monitor) (sw sh bh : Int) (resizehints : Bool)
+    (layoutHasArrange : Bool) (x y w h : Int) (interact : Bool) :
+    let res := Pure.applySizeHintsPure c mon sw sh bh resizehints layoutHasArrange x y w h interact
+    1 ≤ res.2.2.2.1 ∧ 1 ≤ res.2.2.2.2 := by
+  unfold Pure.applySizeHintsPure
+  dsimp only
+  constructor <;> (unfold Util.maxInt; split <;> omega)
 
 theorem computeNumlockMask_zero (maxK : Nat) (modmap : Array UInt8) :
     Pure.computeNumlockMask 0 maxK modmap = 0 := by

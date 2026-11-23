@@ -1,5 +1,6 @@
 import X11
 import Dwm.Types
+import Dwm.Util
 
 namespace Dwm.Config
 
@@ -56,10 +57,10 @@ def screenWidth : Int := 1920
 def screenHeight : Int := 1080
 
 def floatx (p : Float) : Int :=
-  Int.ofNat ((Float.ofInt screenWidth - Float.ofInt screenWidth * p) / 2.0 + 0.5).toUInt64.toNat
+  Util.floatToNonnegInt ((Float.ofInt screenWidth - Float.ofInt screenWidth * p) / 2.0 + 0.5)
 
 def floaty (p : Float) : Int :=
-  Int.ofNat ((Float.ofInt screenHeight - Float.ofInt screenHeight * p) / 2.0 + 0.5).toUInt64.toNat
+  Util.floatToNonnegInt ((Float.ofInt screenHeight - Float.ofInt screenHeight * p) / 2.0 + 0.5)
 
 def floatw (p : Float) : Int :=
   screenWidth - floatx p * 2

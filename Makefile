@@ -40,13 +40,17 @@ install: all
 	sed "s/VERSION/${VERSION}/g" < dwm.1 > ${DESTDIR}${MANPREFIX}/man1/dwm.1
 	chmod 644 ${DESTDIR}${MANPREFIX}/man1/dwm.1
 	rm -f dwm
-	$(if $(SUDO_USER),sudo -u $(SUDO_USER) )mkdir -p "$(USER_HOME)/.local/share"
-	rm -f "$(USER_HOME)/.local/share/dwm"
-	$(if $(SUDO_USER),sudo -u $(SUDO_USER) )ln -s "$(CURDIR)/autostart" "$(USER_HOME)/.local/share/dwm"
+	if [ -z "${DESTDIR}" ]; then \
+		$(if $(SUDO_USER),sudo -u $(SUDO_USER) )mkdir -p "$(USER_HOME)/.local/share" && \
+		rm -f "$(USER_HOME)/.local/share/dwm" && \
+		$(if $(SUDO_USER),sudo -u $(SUDO_USER) )ln -s "$(CURDIR)/autostart" "$(USER_HOME)/.local/share/dwm"; \
+	fi
 
 uninstall:
 	rm -f ${DESTDIR}${PREFIX}/bin/dwm\
 		${DESTDIR}${MANPREFIX}/man1/dwm.1
-	rm -f "$(USER_HOME)/.local/share/dwm"
+	if [ -z "${DESTDIR}" ] && [ -L "$(USER_HOME)/.local/share/dwm" ]; then \
+		rm -f "$(USER_HOME)/.local/share/dwm"; \
+	fi
 
 .PHONY: all dwm transient test e2e spawn clean install uninstall

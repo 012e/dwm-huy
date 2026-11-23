@@ -359,6 +359,7 @@ LEAN_EXPORT lean_obj_res x11_configure_window(
   if ((mask & CWWidth) && wc.width < 1) wc.width = 1;
   if ((mask & CWHeight) && wc.height < 1) wc.height = 1;
   wc.border_width = (int)(int32_t)bw;
+  if ((mask & CWBorderWidth) && wc.border_width < 0) wc.border_width = 0;
   wc.sibling = (Window)sibling;
   wc.stack_mode = (int)(int32_t)stack_mode;
   XConfigureWindow(as_dpy(d), (Window)win, mask, &wc);
@@ -414,8 +415,10 @@ LEAN_EXPORT lean_obj_res x11_ungrab_key(b_lean_obj_arg d, uint32_t kc, uint32_t 
 LEAN_EXPORT lean_obj_res x11_get_keyboard_mapping(b_lean_obj_arg d) {
   int start = 0, end = 0, skip = 0;
   XDisplayKeycodes(as_dpy(d), &start, &end);
+  if (end < start)
+    return lean_io_result_mk_ok(mk_prod(lean_box_uint32(0), mk_prod(lean_box_uint32(0), lean_alloc_array(0, 0))));
   KeySym *syms = XGetKeyboardMapping(as_dpy(d), (KeyCode)start, end - start + 1, &skip);
-  if (!syms || skip <= 0 || end < start) {
+  if (!syms || skip <= 0) {
     if (syms) XFree(syms);
     return lean_io_result_mk_ok(mk_prod(lean_box_uint32(0), mk_prod(lean_box_uint32(0), lean_alloc_array(0, 0))));
   }
@@ -590,22 +593,33 @@ LEAN_EXPORT lean_obj_res x11_get_text_prop(b_lean_obj_arg d, uint64_t win, uint6
   Display *dpy = as_dpy(d);
   char **list = NULL;
   int n = 0;
+  int ok = 0;
   XTextProperty name = {0};
   char buf[256];
   buf[0] = '\0';
-  if (!XGetTextProperty(dpy, (Window)win, &name, (Atom)atom) || !name.nitems) {
+  if (!XGetTextProperty(dpy, (Window)win, &name, (Atom)atom) || !name.nitems || !name.value || name.format != 8) {
     if (name.value) XFree(name.value);
     return lean_io_result_mk_ok(mk_none());
   }
   if (name.encoding == XA_STRING) {
     strncpy(buf, (char *)name.value, sizeof(buf) - 1);
+    ok = 1;
   } else if (XmbTextPropertyToTextList(dpy, &name, &list, &n) >= Success) {
-    if (n > 0 && list && *list) strncpy(buf, *list, sizeof(buf) - 1);
+    if (n > 0 && list && *list) {
+      strncpy(buf, *list, sizeof(buf) - 1);
+      ok = 1;
+    }
     if (list) XFreeStringList(list);
+  } else {
+    Atom utf8 = XInternAtom(dpy, "UTF8_STRING", True);
+    if (utf8 != None && name.encoding == utf8) {
+      strncpy(buf, (char *)name.value, sizeof(buf) - 1);
+      ok = 1;
+    }
   }
   buf[sizeof(buf) - 1] = '\0';
-  if (name.value) XFree(name.value);
-  return lean_io_result_mk_ok(mk_some(lean_mk_string(buf)));
+  XFree(name.value);
+  return lean_io_result_mk_ok(ok ? mk_some(lean_mk_string(buf)) : mk_none());
 }
 
 LEAN_EXPORT lean_obj_res x11_change_property_u32(
@@ -860,8 +874,10 @@ LEAN_EXPORT lean_obj_res xft_match_fallback_font(b_lean_obj_arg d, uint32_t s, b
   FcPattern *base = (FcPattern *)unwrap_ptr(p_obj);
   if (!base) return lean_io_result_mk_ok(mk_none());
   FcCharSet *cs = FcCharSetCreate();
+  if (!cs) return lean_io_result_mk_ok(mk_none());
   FcCharSetAddChar(cs, (FcChar32)cp);
   FcPattern *pat = FcPatternDuplicate(base);
+  if (!pat) { FcCharSetDestroy(cs); return lean_io_result_mk_ok(mk_none()); }
   FcPatternAddCharSet(pat, FC_CHARSET, cs);
   FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
   FcConfigSubstitute(NULL, pat, FcMatchPattern);

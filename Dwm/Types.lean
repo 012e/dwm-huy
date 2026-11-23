@@ -107,19 +107,19 @@ def Pertag.getLtPair (p : Pertag) (i : Nat) : LayoutKind × LayoutKind :=
   p.ltidxs.getD i (.tile, .floating)
 
 def Pertag.setNmaster (p : Pertag) (i : Nat) (v : Int) : Pertag :=
-  if i < p.nmasters.size then { p with nmasters := p.nmasters.set! i v } else p
+  if h : i < p.nmasters.size then { p with nmasters := p.nmasters.set i v } else p
 
 def Pertag.setMfact (p : Pertag) (i : Nat) (v : Float) : Pertag :=
-  if i < p.mfacts.size then { p with mfacts := p.mfacts.set! i v } else p
+  if h : i < p.mfacts.size then { p with mfacts := p.mfacts.set i v } else p
 
 def Pertag.setSellt (p : Pertag) (i : Nat) (v : Bool) : Pertag :=
-  if i < p.sellts.size then { p with sellts := p.sellts.set! i v } else p
+  if h : i < p.sellts.size then { p with sellts := p.sellts.set i v } else p
 
 def Pertag.setLtAt (p : Pertag) (i : Nat) (sellt : Bool) (lt : LayoutKind) : Pertag :=
-  if i < p.ltidxs.size then
-    let (l0, l1) := p.ltidxs.getD i (.tile, .floating)
+  if h : i < p.ltidxs.size then
+    let (l0, l1) := p.ltidxs[i]
     let pair := if sellt then (l0, lt) else (lt, l1)
-    { p with ltidxs := p.ltidxs.set! i pair }
+    { p with ltidxs := p.ltidxs.set i pair }
   else p
 
 structure Client where

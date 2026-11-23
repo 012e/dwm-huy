@@ -36,13 +36,10 @@ def computeNumlockMask (nlKeycode : UInt8) (maxKeyPerMod : Nat) (modmap : Array 
           mask := (1 : UInt32) <<< i.toUInt32
     return mask
 
-private def floatToIntRound (f : Float) : Int :=
-  if !f.isFinite || f <= 0.0 then 0 else Int.ofNat f.toUInt64.toNat
-
-def applySizeHintsPure
+private def applySizeHintsRaw
     (c : Client) (mon : Monitor) (sw sh bh : Int) (resizehints : Bool)
     (layoutHasArrange : Bool) (x y w h : Int) (interact : Bool) :
-    Bool × Int × Int × Int × Int := Id.run do
+    Int × Int × Int × Int := Id.run do
   let mut x := x
   let mut y := y
   let mut w := Util.maxInt 1 w
@@ -71,9 +68,9 @@ def applySizeHintsPure
       let wf := Float.ofInt w
       let hf := Float.ofInt h
       if hf > 0.0 && c.maxa < wf / hf then
-        w := floatToIntRound (hf * c.maxa + 0.5)
+        w := Util.floatToNonnegInt (hf * c.maxa + 0.5)
       else if wf > 0.0 && c.mina < hf / wf then
-        h := floatToIntRound (wf * c.mina + 0.5)
+        h := Util.floatToNonnegInt (wf * c.mina + 0.5)
     if baseismin then
       w := w - c.basew
       h := h - c.baseh
@@ -85,8 +82,17 @@ def applySizeHintsPure
     h := Util.maxInt (h + c.baseh) c.minh
     if c.maxw > 0 then w := Util.minInt w c.maxw
     if c.maxh > 0 then h := Util.minInt h c.maxh
+  return (x, y, w, h)
+
+def applySizeHintsPure
+    (c : Client) (mon : Monitor) (sw sh bh : Int) (resizehints : Bool)
+    (layoutHasArrange : Bool) (x y w h : Int) (interact : Bool) :
+    Bool × Int × Int × Int × Int :=
+  let (x, y, w0, h0) := applySizeHintsRaw c mon sw sh bh resizehints layoutHasArrange x y w h interact
+  let w := Util.maxInt 1 w0
+  let h := Util.maxInt 1 h0
   let changed := x != c.x || y != c.y || w != c.w || h != c.h
-  return (changed, x, y, w, h)
+  (changed, x, y, w, h)
 
 def computeTileGeoms (wx wy ww wh nmaster : Int) (mfact : Float)
     (bws : Array Int) : Array (Int × Int × Int × Int) := Id.run do
@@ -94,7 +100,7 @@ def computeTileGeoms (wx wy ww wh nmaster : Int) (mfact : Float)
   if n == 0 then return #[]
   let mw : Int :=
     if n > nmaster then
-      if nmaster > 0 then Int.ofNat (Float.ofInt ww * mfact).toUInt64.toNat else 0
+      if nmaster > 0 then Util.floatToNonnegInt (Float.ofInt ww * mfact) else 0
     else ww
   let mut my : Int := 0
   let mut ty : Int := 0
@@ -271,7 +277,11 @@ def pertagOnView (p : Pertag) (rawArg maskedTagset : UInt32) (numRegularTags : N
     { p with curTag := p.prevTag, prevTag := p.curTag }
 
 def pertagOnToggleView (p : Pertag) (newTagset : UInt32) (numRegularTags : Nat) : Pertag :=
-  if newTagset == 0xFFFFFFFF then
+  let allRegularMask : UInt32 :=
+    if numRegularTags == 0 then 0
+    else if numRegularTags < 32 then ((1 : UInt32) <<< numRegularTags.toUInt32) - 1
+    else 0xFFFFFFFF
+  if newTagset == 0xFFFFFFFF || (numRegularTags > 0 && (newTagset &&& allRegularMask) == allRegularMask) then
     { p with prevTag := p.curTag, curTag := 0 }
   else if p.curTag == 0 || (newTagset &&& ((1 : UInt32) <<< (p.curTag - 1).toUInt32)) == 0 then
     let i := firstSetBit newTagset numRegularTags

@@ -471,9 +471,11 @@ def run_x11_assertions(
         libX11.XSync(dpy, 0)
         time.sleep(0.08)
         assert get_win_attrs(dpy, w_ff).width == ff_tiled_w, "tiled ConfigureRequest must not resize window"
-        # Floating firefox applies its rule floatBorderPx=3 immediately
+        # Floating firefox applies its rule floatBorderPx=3 immediately, and un-floating in-place restores borderpx=1
         press_combo(0x0020, shift=True)
         wait_until(lambda: get_win_attrs(dpy, w_ff).border_width == 3, "floating firefox applied floatborderpx=3")
+        press_combo(0x0020, shift=True)
+        wait_until(lambda: get_win_attrs(dpy, w_ff).border_width == 1, "un-floating firefox in-place restored borderpx=1")
         libX11.XDestroyWindow(dpy, w_ff)
         libX11.XSync(dpy, 0)
 
@@ -537,6 +539,13 @@ def run_x11_assertions(
         press_combo(0x006A)
         time.sleep(0.1)
         assert get_prop_ulongs(dpy, root, net_active_window) == [w_gimp], "lockfullscreen failed"
+
+        # ConfigureRequest on fullscreen window must be rejected (stays fullscreen)
+        fs_w = get_win_attrs(dpy, w_gimp).width
+        libX11.XMoveResizeWindow(dpy, w_gimp, 10, 10, 300, 300)
+        libX11.XSync(dpy, 0)
+        time.sleep(0.08)
+        assert get_win_attrs(dpy, w_gimp).width == fs_w, "fullscreen ConfigureRequest must not resize window"
 
         # _NET_WM_STATE_TOGGLE (2) exits fullscreen and restores 500x500 bw=5
         ev.data.l[0] = 2

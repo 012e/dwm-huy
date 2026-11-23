@@ -101,8 +101,8 @@ def main() -> int:
     sudo_user = os.environ.get("SUDO_USER")
 
     if args.uninstall:
-        rm_bin = (["sudo"] if needs_sudo(bin_path) else []) + ["rm", "-f", str(bin_path)]
-        rm_man = (["sudo"] if needs_sudo(man_path) else []) + ["rm", "-f", str(man_path)]
+        rm_bin = (["sudo"] if needs_sudo(bin_dir) else []) + ["rm", "-f", str(bin_path)]
+        rm_man = (["sudo"] if needs_sudo(man_dir) else []) + ["rm", "-f", str(man_path)]
         run_cmd(rm_bin, dry_run=args.dry_run)
         run_cmd(rm_man, dry_run=args.dry_run)
         if not args.destdir and autostart_link.is_symlink():
