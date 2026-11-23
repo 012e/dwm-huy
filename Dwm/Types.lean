@@ -159,6 +159,10 @@ structure Client where
   mon : MonId := 0
   deriving Inhabited
 
+def Client.effectiveBorderWidth (c : Client) : Int :=
+  if c.isfloating && c.hasfloatbw && !c.isfullscreen then c.floatborderpx
+  else c.bw
+
 structure Monitor where
   id : MonId
   num : Int

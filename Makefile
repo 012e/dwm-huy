@@ -40,6 +40,7 @@ install: all
 	sed "s/VERSION/${VERSION}/g" < dwm.1 > ${DESTDIR}${MANPREFIX}/man1/dwm.1
 	chmod 644 ${DESTDIR}${MANPREFIX}/man1/dwm.1
 	rm -f dwm
+	$(if $(SUDO_USER),sudo -u $(SUDO_USER) )mkdir -p "$(USER_HOME)/.local/share"
 	rm -f "$(USER_HOME)/.local/share/dwm"
 	$(if $(SUDO_USER),sudo -u $(SUDO_USER) )ln -s "$(CURDIR)/autostart" "$(USER_HOME)/.local/share/dwm"
 

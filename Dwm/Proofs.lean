@@ -110,4 +110,14 @@ theorem uniqueRects_size_le (rects : Array X11.RawRect) :
       simp only [Array.size_push] at this
       omega
 
+theorem selectFocusStack_single (w : X11.Window) (delta : Int) :
+    Pure.selectFocusStack [w] w delta = some w := by
+  unfold Pure.selectFocusStack
+  split <;> simp
+
+theorem selectFocusStack_nil (sel : X11.Window) (delta : Int) :
+    Pure.selectFocusStack [] sel delta = none := by
+  unfold Pure.selectFocusStack
+  split <;> simp
+
 end Dwm.Proofs

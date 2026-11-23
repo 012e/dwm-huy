@@ -37,7 +37,7 @@ def computeNumlockMask (nlKeycode : UInt8) (maxKeyPerMod : Nat) (modmap : Array 
     return mask
 
 private def floatToIntRound (f : Float) : Int :=
-  if f <= 0.0 then 0 else Int.ofNat f.toUInt64.toNat
+  if !f.isFinite || f <= 0.0 then 0 else Int.ofNat f.toUInt64.toNat
 
 def applySizeHintsPure
     (c : Client) (mon : Monitor) (sw sh bh : Int) (resizehints : Bool)
@@ -47,18 +47,19 @@ def applySizeHintsPure
   let mut y := y
   let mut w := Util.maxInt 1 w
   let mut h := Util.maxInt 1 h
-  let cw := clientWidth c.w c.bw
-  let ch := clientHeight c.h c.bw
+  let bw := c.effectiveBorderWidth
+  let cw := clientWidth c.w bw
+  let ch := clientHeight c.h bw
   if interact then
     if x > sw then x := sw - cw
     if y > sh then y := sh - ch
-    if x + w + 2 * c.bw < 0 then x := 0
-    if y + h + 2 * c.bw < 0 then y := 0
+    if x + w + 2 * bw < 0 then x := 0
+    if y + h + 2 * bw < 0 then y := 0
   else
     if x >= mon.wx + mon.ww then x := mon.wx + mon.ww - cw
     if y >= mon.wy + mon.wh then y := mon.wy + mon.wh - ch
-    if x + w + 2 * c.bw <= mon.wx then x := mon.wx
-    if y + h + 2 * c.bw <= mon.wy then y := mon.wy
+    if x + w + 2 * bw <= mon.wx then x := mon.wx
+    if y + h + 2 * bw <= mon.wy then y := mon.wy
   if h < bh then h := bh
   if w < bh then w := bh
   if resizehints || c.isfloating || !layoutHasArrange then
@@ -77,13 +78,13 @@ def applySizeHintsPure
       w := w - c.basew
       h := h - c.baseh
     if c.incw > 0 then
-      w := w - (w % c.incw)
+      w := w - Int.tmod w c.incw
     if c.inch > 0 then
-      h := h - (h % c.inch)
+      h := h - Int.tmod h c.inch
     w := Util.maxInt (w + c.basew) c.minw
     h := Util.maxInt (h + c.baseh) c.minh
-    if c.maxw != 0 then w := Util.minInt w c.maxw
-    if c.maxh != 0 then h := Util.minInt h c.maxh
+    if c.maxw > 0 then w := Util.minInt w c.maxw
+    if c.maxh > 0 then h := Util.minInt h c.maxh
   let changed := x != c.x || y != c.y || w != c.w || h != c.h
   return (changed, x, y, w, h)
 
@@ -151,6 +152,7 @@ private def strContains (haystack needle : String) : Bool :=
 
 structure RuleMatchResult where
   tags : UInt32
+  hasRuleTags : Bool
   isFloating : Bool
   floatX : Option Int
   floatY : Option Int
@@ -186,11 +188,13 @@ def applyRulesPure (rules : Array Rule) (cls inst title : String)
         if r.floatH >= 0 then floatH := some r.floatH
       if r.monitor >= 0 then
         targetMonNum := some r.monitor
+  let hasRuleTags := (tags &&& tagMask) != 0
   let finalTags :=
-    if (tags &&& tagMask) != 0 then tags &&& tagMask
+    if hasRuleTags then tags &&& tagMask
     else monTagset &&& (~~~spTagMask)
   return {
     tags := finalTags
+    hasRuleTags
     isFloating
     floatX
     floatY
@@ -210,10 +214,7 @@ def selectFocusStack (visibleClients : List X11.Window) (sel : X11.Window)
     let before := visibleClients.takeWhile (· != sel)
     match before.getLast? with
     | some prev => some prev
-    | none =>
-      match visibleClients.dropWhile (· != sel) with
-      | _ :: rest => rest.getLast?
-      | [] => none
+    | none => visibleClients.getLast?
 
 def dirToMonIdx (count curIdx : Nat) (dir : Int) : Nat :=
   if count == 0 then 0

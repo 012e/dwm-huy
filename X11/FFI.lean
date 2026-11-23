@@ -29,10 +29,14 @@ structure XftDraw where
 @[extern "posix_set_locale_ctype"] opaque setLocaleCtype : IO Bool
 @[extern "posix_setup_sigchld"] opaque setupSigchld : IO Unit
 @[extern "posix_spawn_detached"] opaque spawnRawPtr (dpy : @& RawPtr) (argv : @& Array String) : IO Unit
+@[extern "posix_spawn_wait"] opaque spawnWaitRawPtr (dpy : @& RawPtr) (argv : @& Array String) : IO Int32
 @[extern "posix_is_executable"] opaque isExecutable (path : @& String) : IO Bool
 
 def spawn (dpy : Display) (argv : Array String) : IO Unit :=
   spawnRawPtr dpy.raw argv
+
+def spawnWait (dpy : Display) (argv : Array String) : IO Int32 :=
+  spawnWaitRawPtr dpy.raw argv
 
 /-! Error Handlers -/
 
@@ -112,7 +116,7 @@ opaque changeWindowAttributesRaw (dpy : @& RawPtr) (win : Window) (valueMask eve
 @[extern "x11_store_name"] opaque storeNameRaw (dpy : @& RawPtr) (win : Window) (name : @& String) : IO Unit
 @[extern "x11_set_transient_for_hint"] opaque setTransientForHintRaw (dpy : @& RawPtr) (win propWin : Window) : IO Unit
 @[extern "x11_get_wm_hints"] opaque getWMHintsRaw (dpy : @& RawPtr) (win : Window) : IO (Option (UInt64 × Bool))
-@[extern "x11_set_wm_hints"] opaque setWMHintsRaw (dpy : @& RawPtr) (win : Window) (flags : UInt64) (input : Bool) : IO Unit
+@[extern "x11_set_wm_hints_urgency"] opaque setWMHintsUrgencyRaw (dpy : @& RawPtr) (win : Window) (urg : Bool) : IO Unit
 @[extern "x11_get_wm_protocols"] opaque getWMProtocolsRaw (dpy : @& RawPtr) (win : Window) : IO (Array Atom)
 @[extern "x11_get_property_u32"] opaque getPropertyU32Raw (dpy : @& RawPtr) (win : Window) (prop req : Atom) (longLen : UInt64) : IO (Array UInt64)
 @[extern "x11_get_text_prop"] opaque getTextPropRaw (dpy : @& RawPtr) (win : Window) (atom : Atom) : IO (Option String)
@@ -287,15 +291,18 @@ def storeName (dpy : Display) (win : Window) (name : String) : IO Unit := storeN
 def setTransientForHint (dpy : Display) (win propWin : Window) : IO Unit :=
   setTransientForHintRaw dpy.raw win propWin
 def getWMHints (dpy : Display) (win : Window) : IO (Option (UInt64 × Bool)) := getWMHintsRaw dpy.raw win
-def setWMHintsUrgency (dpy : Display) (win : Window) (urg : Bool) : IO Unit := do
-  let some (flags, input) ← getWMHints dpy win | return
-  let newFlags := if urg then flags ||| XUrgencyHint else flags &&& (~~~XUrgencyHint)
-  setWMHintsRaw dpy.raw win newFlags input
+def setWMHintsUrgency (dpy : Display) (win : Window) (urg : Bool) : IO Unit :=
+  setWMHintsUrgencyRaw dpy.raw win urg
 def getWMProtocols (dpy : Display) (win : Window) : IO (Array Atom) := getWMProtocolsRaw dpy.raw win
 
 def getAtomProp (dpy : Display) (win : Window) (prop req : Atom) (isXembedInfo : Bool := false) : IO Atom := do
-  let vals ← getPropertyU32Raw dpy.raw win prop req 1
+  let longLen : UInt64 := if isXembedInfo then 2 else 1
+  let vals ← getPropertyU32Raw dpy.raw win prop req longLen
   if isXembedInfo then return vals.getD 1 0 else return vals.getD 0 0
+
+def getXembedInfoFlags (dpy : Display) (win : Window) (xembedInfoAtom : Atom) : IO (Option UInt64) := do
+  let vals ← getPropertyU32Raw dpy.raw win xembedInfoAtom xembedInfoAtom 2
+  return vals[1]?
 
 def getState (dpy : Display) (win : Window) (wmStateAtom : Atom) : IO Int := do
   let vals ← getPropertyU32Raw dpy.raw win wmStateAtom wmStateAtom 2

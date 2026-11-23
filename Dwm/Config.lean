@@ -118,7 +118,7 @@ def brightnessdown : Array String := #["brightness", "down"]
 def copyqcmd : Array String := #["copyq", "toggle"]
 def ocr : Array String := #["ocr-to-clipboard"]
 def screenshot : Array String := #["flameshot", "gui"]
-def emoji : Array String := #["rofimoji", " --max-recent", "3"]
+def emoji : Array String := #["rofimoji", "--max-recent", "3"]
 
 def keys : Array KeyBind := #[
   { mod := 0, keysym := X11.XF86XK_AudioMute, action := .spawn mutetoggle },

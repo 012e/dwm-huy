@@ -45,6 +45,8 @@ static lean_external_class *get_ptr_class(void) {
 
 static inline lean_object *wrap_ptr(void *ptr) {
   BoxedPtr *box = (BoxedPtr *)malloc(sizeof(BoxedPtr));
+  if (!box)
+    abort();
   box->ptr = ptr;
   return lean_alloc_external(get_ptr_class(), box);
 }
@@ -131,6 +133,41 @@ LEAN_EXPORT lean_obj_res posix_spawn_detached(b_lean_obj_arg dpy_obj, b_lean_obj
   }
   free(argv);
   return ok_unit();
+}
+
+LEAN_EXPORT lean_obj_res posix_spawn_wait(b_lean_obj_arg dpy_obj, b_lean_obj_arg argv_obj) {
+  Display *dpy = as_dpy(dpy_obj);
+  size_t argc = lean_array_size(argv_obj);
+  if (argc == 0)
+    return ok_i32(0);
+  char **argv = (char **)calloc(argc + 1, sizeof(char *));
+  if (!argv)
+    return ok_i32(-1);
+  for (size_t i = 0; i < argc; i++)
+    argv[i] = (char *)lean_string_cstr(lean_array_get_core(argv_obj, i));
+  struct sigaction old_sa, dfl_sa;
+  sigemptyset(&dfl_sa.sa_mask);
+  dfl_sa.sa_flags = 0;
+  dfl_sa.sa_handler = SIG_DFL;
+  sigaction(SIGCHLD, &dfl_sa, &old_sa);
+  pid_t pid = fork();
+  if (pid == 0) {
+    if (dpy)
+      close(ConnectionNumber(dpy));
+    execvp(argv[0], argv);
+    fprintf(stderr, "dwm: execvp '%s' failed: %s\n", argv[0], strerror(errno));
+    _exit(127);
+  }
+  int status = -1;
+  if (pid > 0) {
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+      ;
+  }
+  sigaction(SIGCHLD, &old_sa, NULL);
+  while (waitpid(-1, NULL, WNOHANG) > 0)
+    ;
+  free(argv);
+  return ok_i32(pid > 0 ? status : -1);
 }
 
 LEAN_EXPORT lean_obj_res posix_is_executable(b_lean_obj_arg path_obj) {
@@ -377,7 +414,7 @@ LEAN_EXPORT lean_obj_res x11_ungrab_key(b_lean_obj_arg d, uint32_t kc, uint32_t 
 LEAN_EXPORT lean_obj_res x11_get_keyboard_mapping(b_lean_obj_arg d) {
   int start = 0, end = 0, skip = 0;
   XDisplayKeycodes(as_dpy(d), &start, &end);
-  KeySym *syms = XGetKeyboardMapping(as_dpy(d), start, end - start + 1, &skip);
+  KeySym *syms = XGetKeyboardMapping(as_dpy(d), (KeyCode)start, end - start + 1, &skip);
   if (!syms || skip <= 0 || end < start) {
     if (syms) XFree(syms);
     return lean_io_result_mk_ok(mk_prod(lean_box_uint32(0), mk_prod(lean_box_uint32(0), lean_alloc_array(0, 0))));
@@ -452,7 +489,7 @@ LEAN_EXPORT lean_obj_res x11_get_window_attributes(b_lean_obj_arg d, uint64_t wi
 
 LEAN_EXPORT lean_obj_res x11_get_transient_for_hint(b_lean_obj_arg d, uint64_t win) {
   Window trans = None;
-  if (!XGetTransientForHint(as_dpy(d), (Window)win, &trans))
+  if (!XGetTransientForHint(as_dpy(d), (Window)win, &trans) || trans == None)
     return lean_io_result_mk_ok(mk_none());
   return lean_io_result_mk_ok(mk_some(lean_box_uint64((uint64_t)trans)));
 }
@@ -507,20 +544,24 @@ LEAN_EXPORT lean_obj_res x11_get_wm_hints(b_lean_obj_arg d, uint64_t win) {
   return lean_io_result_mk_ok(mk_some(mk_prod(lean_box_uint64(flags), lean_box(input))));
 }
 
-LEAN_EXPORT lean_obj_res x11_set_wm_hints(b_lean_obj_arg d, uint64_t win, uint64_t flags, uint8_t input) {
-  XWMHints wmh;
-  memset(&wmh, 0, sizeof(wmh));
-  wmh.flags = (long)flags;
-  wmh.input = input ? True : False;
-  XSetWMHints(as_dpy(d), (Window)win, &wmh);
+LEAN_EXPORT lean_obj_res x11_set_wm_hints_urgency(b_lean_obj_arg d, uint64_t win, uint8_t urg) {
+  Display *dpy = as_dpy(d);
+  XWMHints *wmh = XGetWMHints(dpy, (Window)win);
+  if (!wmh)
+    return ok_unit();
+  wmh->flags = urg ? (wmh->flags | XUrgencyHint) : (wmh->flags & ~XUrgencyHint);
+  XSetWMHints(dpy, (Window)win, wmh);
+  XFree(wmh);
   return ok_unit();
 }
 
 LEAN_EXPORT lean_obj_res x11_get_wm_protocols(b_lean_obj_arg d, uint64_t win) {
   Atom *protocols = NULL;
   int n = 0;
-  if (!XGetWMProtocols(as_dpy(d), (Window)win, &protocols, &n) || !protocols || n <= 0)
+  if (!XGetWMProtocols(as_dpy(d), (Window)win, &protocols, &n) || !protocols || n <= 0) {
+    if (protocols) XFree(protocols);
     return lean_io_result_mk_ok(lean_alloc_array(0, 0));
+  }
   lean_object *arr = lean_alloc_array((size_t)n, (size_t)n);
   for (int i = 0; i < n; i++)
     lean_array_set_core(arr, (size_t)i, lean_box_uint64((uint64_t)protocols[i]));
@@ -549,7 +590,7 @@ LEAN_EXPORT lean_obj_res x11_get_text_prop(b_lean_obj_arg d, uint64_t win, uint6
   Display *dpy = as_dpy(d);
   char **list = NULL;
   int n = 0;
-  XTextProperty name;
+  XTextProperty name = {0};
   char buf[256];
   buf[0] = '\0';
   if (!XGetTextProperty(dpy, (Window)win, &name, (Atom)atom) || !name.nitems) {
@@ -571,6 +612,8 @@ LEAN_EXPORT lean_obj_res x11_change_property_u32(
     b_lean_obj_arg d, uint64_t win, uint64_t prop, uint64_t type_atom, uint8_t append, b_lean_obj_arg vals) {
   size_t n = lean_array_size(vals);
   unsigned long *buf = (unsigned long *)calloc(n ? n : 1, sizeof(unsigned long));
+  if (!buf)
+    return ok_unit();
   for (size_t i = 0; i < n; i++)
     buf[i] = (unsigned long)lean_unbox_uint64(lean_array_get_core(vals, i));
   XChangeProperty(as_dpy(d), (Window)win, (Atom)prop, (Atom)type_atom, 32,
@@ -731,7 +774,7 @@ LEAN_EXPORT lean_obj_res x11_xinerama_query_screens(b_lean_obj_arg d) {
 
 LEAN_EXPORT lean_obj_res x11_create_pixmap(b_lean_obj_arg d, uint32_t s, uint64_t root, uint32_t w, uint32_t h) {
   Display *dpy = as_dpy(d);
-  return ok_u64((uint64_t)XCreatePixmap(dpy, (Drawable)root, w ? w : 1u, h ? h : 1u, DefaultDepth(dpy, (int)s)));
+  return ok_u64((uint64_t)XCreatePixmap(dpy, (Drawable)root, w ? w : 1u, h ? h : 1u, (unsigned int)DefaultDepth(dpy, (int)s)));
 }
 
 LEAN_EXPORT lean_obj_res x11_create_gc(b_lean_obj_arg d, uint64_t root) {
@@ -755,6 +798,7 @@ LEAN_EXPORT lean_obj_res x11_draw_polygon(b_lean_obj_arg d, uint64_t dr, uint64_
   int n = (int)(lean_array_size(coords) / 2);
   if (n <= 0) return ok_unit();
   XPoint *pts = (XPoint *)calloc((size_t)n, sizeof(XPoint));
+  if (!pts) return ok_unit();
   for (int i = 0; i < n; i++) {
     pts[i].x = (short)(int32_t)lean_unbox_uint32(lean_array_get_core(coords, (size_t)(2 * i)));
     pts[i].y = (short)(int32_t)lean_unbox_uint32(lean_array_get_core(coords, (size_t)(2 * i + 1)));
@@ -797,7 +841,7 @@ LEAN_EXPORT lean_obj_res xft_text_extents_width(b_lean_obj_arg d, b_lean_obj_arg
   if (!f || (size_t)off + (size_t)len > lean_sarray_size(bytes)) return ok_u32(0);
   XGlyphInfo ext;
   XftTextExtentsUtf8(as_dpy(d), f, (const XftChar8 *)(lean_sarray_cptr(bytes) + off), (int)len, &ext);
-  return ok_i32(ext.xOff);
+  return ok_u32(ext.xOff > 0 ? (uint32_t)ext.xOff : 0u);
 }
 
 LEAN_EXPORT lean_obj_res fc_name_parse(b_lean_obj_arg name) {

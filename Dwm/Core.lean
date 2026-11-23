@@ -111,7 +111,8 @@ def systrayToMon (m? : Option MonId) : DwmM (Option MonId) := do
 
 def getSystrayWidth : DwmM Int := do
   let st ← get
-  return Pure.computeSystrayWidth (st.systrayIcons.map (·.w))
+  let mapped := st.systrayIcons.filter (·.tags != 0)
+  return Pure.computeSystrayWidth (mapped.map (·.w))
     Config.systrayspacing Config.showsystray
 
 def createMon (id : MonId) (num : Int) : Monitor := Id.run do
@@ -173,8 +174,7 @@ def resizeBarWin (monId : MonId) : DwmM Unit := do
     (Int32.ofInt m.wx) (Int32.ofInt m.barY) rw.toNat.toUInt32 st.bh.toNat.toUInt32
 
 def effectiveBorderWidth (c : Client) : Int :=
-  if c.isfloating && c.hasfloatbw && !c.isfullscreen then c.floatborderpx
-  else c.bw
+  c.effectiveBorderWidth
 
 def configure (c : Client) : DwmM Unit := do
   let st ← get
@@ -316,7 +316,8 @@ def drawBar (monId : MonId) : DwmM Unit := do
   let mut ltsym := m.ltsymbol
   if m.curLayout == .monocle then
     let tiled := nextTiled m m.clients st.clients
-    ltsym := Pure.computeMonocleLabel tiled m.stack.head?
+    let topTiled := m.stack.find? (tiled.contains ·)
+    ltsym := Pure.computeMonocleLabel tiled topTiled
     modifyMon monId fun mon => { mon with ltsymbol := ltsym }
 
   let ltW ← textW ltsym
@@ -360,7 +361,7 @@ def restack (monId : MonId) : DwmM Unit := do
   let some selC := st.clients[selWin]? | return
   if selC.isfloating || !m.curLayout.hasArrange then
     X11.raiseWindow st.dpy selWin
-  if m.curLayout.hasArrange then
+  if m.curLayout.hasArrange && m.barwin != X11.noneWin then
     let mut sibling := m.barwin
     for sw in m.stack do
       if let some c := st.clients[sw]? then
@@ -382,9 +383,10 @@ partial def showHideList (wins : List X11.Window) (mon : Monitor) : DwmM Unit :=
       if isClientVisible c mon then
         let mut cx := c.x
         let mut cy := c.y
+        let bw := c.effectiveBorderWidth
         if (c.tags &&& Config.spTagMask) != 0 && c.isfloating then
-          cx := mon.wx + (mon.ww / 2 - Pure.clientWidth c.w c.bw / 2)
-          cy := mon.wy + (mon.wh / 2 - Pure.clientHeight c.h c.bw / 2)
+          cx := mon.wx + (mon.ww / 2 - Pure.clientWidth c.w bw / 2)
+          cy := mon.wy + (mon.wh / 2 - Pure.clientHeight c.h bw / 2)
           modifyClient w fun cl => { cl with x := cx, y := cy }
         X11.moveWindow st.dpy w (Int32.ofInt cx) (Int32.ofInt cy)
         if (!mon.curLayout.hasArrange || c.isfloating) && !c.isfullscreen then
@@ -392,7 +394,8 @@ partial def showHideList (wins : List X11.Window) (mon : Monitor) : DwmM Unit :=
         showHideList rest mon
       else
         showHideList rest mon
-        X11.moveWindow st.dpy w (Int32.ofInt (Pure.clientWidth c.w c.bw * (-2))) (Int32.ofInt c.y)
+        let bw := c.effectiveBorderWidth
+        X11.moveWindow st.dpy w (Int32.ofInt (Pure.clientWidth c.w bw * (-2))) (Int32.ofInt c.y)
 
 def tileMon (monId : MonId) : DwmM Unit := do
   let st ← get
@@ -679,13 +682,18 @@ def applyRules (win : X11.Window) : DwmM Unit := do
       | none => c.mon
     | none => c.mon
   let some tm := st.mons[targetMon]? | return
-  let cw := Pure.clientWidth c.w c.bw
-  let ch := Pure.clientHeight c.h c.bw
+  let finalTags :=
+    if res.hasRuleTags then res.tags
+    else tm.curTagset &&& (~~~Config.spTagMask)
+  let effBw :=
+    if res.isFloating then res.floatBorderPx.getD c.bw else c.bw
+  let cw := Pure.clientWidth c.w effBw
+  let ch := Pure.clientHeight c.h effBw
   let mut nx := c.x
   let mut ny := c.y
   let mut nw := c.w
   let mut nh := c.h
-  if (res.tags &&& Config.spTagMask) != 0 && res.isFloating then
+  if (finalTags &&& Config.spTagMask) != 0 && res.isFloating then
     nx := tm.wx + (tm.ww / 2 - cw / 2)
     ny := tm.wy + (tm.wh / 2 - ch / 2)
   if res.isFloating then
@@ -696,7 +704,7 @@ def applyRules (win : X11.Window) : DwmM Unit := do
   modifyClient win fun cl => {
     cl with
     isfloating := res.isFloating
-    tags := res.tags
+    tags := finalTags
     x := nx, y := ny, w := nw, h := nh
     mon := targetMon
     floatborderpx := res.floatBorderPx.getD cl.floatborderpx
@@ -726,18 +734,16 @@ def manage (win : X11.Window) (wa : X11.WindowAttributes) : DwmM Unit := do
     applyRules win
   let some c ← getClient? win | return
   let some m ← getMon? c.mon | return
+  let initBw := c.effectiveBorderWidth
   let mut cx := c.x
   let mut cy := c.y
-  if cx + Pure.clientWidth c.w c.bw > m.wx + m.ww then
-    cx := m.wx + m.ww - Pure.clientWidth c.w c.bw
-  if cy + Pure.clientHeight c.h c.bw > m.wy + m.wh then
-    cy := m.wy + m.wh - Pure.clientHeight c.h c.bw
+  if cx + Pure.clientWidth c.w initBw > m.wx + m.ww then
+    cx := m.wx + m.ww - Pure.clientWidth c.w initBw
+  if cy + Pure.clientHeight c.h initBw > m.wy + m.wh then
+    cy := m.wy + m.wh - Pure.clientHeight c.h initBw
   cx := Util.maxInt cx m.wx
   cy := Util.maxInt cy m.wy
   modifyClient win fun cl => { cl with x := cx, y := cy, bw := Config.borderpx }
-  let initBw :=
-    if c.isfloating && c.hasfloatbw && !c.isfullscreen then c.floatborderpx
-    else Config.borderpx
 
   X11.configureWindow st.dpy win X11.CWBorderWidth 0 0 0 0 (Int32.ofInt initBw) X11.noneWin 0
   X11.setWindowBorder st.dpy win st.schemes.norm.borderPixel
@@ -757,6 +763,11 @@ def manage (win : X11.Window) (wa : X11.WindowAttributes) : DwmM Unit := do
       pure f
     else
       pure true
+  if let some c3 ← getClient? win then
+    let curBw := c3.effectiveBorderWidth
+    if curBw != initBw then
+      X11.configureWindow st.dpy win X11.CWBorderWidth 0 0 0 0 (Int32.ofInt curBw) X11.noneWin 0
+      configure c3
   if isFloat then
     X11.raiseWindow st.dpy win
   attach win c2.mon
@@ -814,7 +825,7 @@ def updateSystrayIconGeom (win : X11.Window) (w h : Int) : DwmM Unit := do
   let st ← get
   let bh := st.bh
   let some ic0 := st.systrayIcons.find? (·.win == win) | return
-  let some m := st.mons[ic0.mon]? | return
+  let some m := st.mons[ic0.mon]?.orElse (fun _ => st.mons[st.selmon]?) | return
   let mut nw :=
     if w == h then bh
     else if h == bh then w
@@ -837,8 +848,7 @@ def updateSystrayIconState (win : X11.Window) (atom : X11.Atom) : DwmM Unit := d
   let st ← get
   if !Config.showsystray || atom != st.xatoms.xembedInfo then return
   let some ic := st.systrayIcons.find? (·.win == win) | return
-  let flags ← X11.getAtomProp st.dpy win st.xatoms.xembedInfo st.xatoms.xembedInfo true
-  if flags == 0 then return
+  let some flags ← X11.getXembedInfoFlags st.dpy win st.xatoms.xembedInfo | return
   let some trayWin := st.systrayWin | return
   if (flags &&& X11.XEMBED_MAPPED) != 0 && ic.tags == 0 then
     modify fun s => { s with systrayIcons := s.systrayIcons.map fun x => if x.win == win then { x with tags := 1 } else x }
@@ -871,9 +881,10 @@ def updateSystray : DwmM Unit := do
     | none =>
       let tw ← X11.createSimpleWindow st.dpy st.root
         (Int32.ofInt x) (Int32.ofInt m.barY) 1 st.bh.toNat.toUInt32 0 0 st.schemes.sel.bgPixel
-      X11.selectInput st.dpy tw X11.SubstructureNotifyMask
       X11.changePropCardinal st.dpy tw st.netatoms.systemTrayOrientation st.netatoms.systemTrayOrientationHorz
-      X11.changeWindowSystrayAttrs st.dpy tw (X11.ButtonPressMask ||| X11.ExposureMask) true st.schemes.norm.bgPixel
+      X11.changeWindowSystrayAttrs st.dpy tw
+        (X11.ButtonPressMask ||| X11.ExposureMask ||| X11.SubstructureNotifyMask)
+        true st.schemes.norm.bgPixel
       X11.mapRaised st.dpy tw
       X11.setSelectionOwner st.dpy st.netatoms.systemTray tw
       let owner ← X11.getSelectionOwner st.dpy st.netatoms.systemTray
@@ -890,13 +901,16 @@ def updateSystray : DwmM Unit := do
   let mut w : Int := 0
   let mut updatedIcons : List Client := []
   for ic in (← get).systrayIcons do
-    X11.changeWindowBackPixel st.dpy ic.win st.schemes.norm.bgPixel
-    X11.mapRaised st.dpy ic.win
-    w := w + Config.systrayspacing
-    let ix := w
-    X11.moveResizeWindow st.dpy ic.win (Int32.ofInt ix) 0 ic.w.toNat.toUInt32 ic.h.toNat.toUInt32
-    w := w + ic.w
-    updatedIcons := updatedIcons ++ [{ ic with x := ix, mon := mid }]
+    if ic.tags != 0 then
+      X11.changeWindowBackPixel st.dpy ic.win st.schemes.norm.bgPixel
+      X11.mapRaised st.dpy ic.win
+      w := w + Config.systrayspacing
+      let ix := w
+      X11.moveResizeWindow st.dpy ic.win (Int32.ofInt ix) 0 ic.w.toNat.toUInt32 ic.h.toNat.toUInt32
+      w := w + ic.w
+      updatedIcons := updatedIcons ++ [{ ic with x := ix, mon := mid }]
+    else
+      updatedIcons := updatedIcons ++ [{ ic with mon := mid }]
   modify fun s => { s with systrayIcons := updatedIcons }
 
   let finalW := if w != 0 then w + Config.systrayspacing else 1
@@ -910,7 +924,6 @@ def updateSystray : DwmM Unit := do
   X11.configureWindow st.dpy trayWin mask (Int32.ofInt x) (Int32.ofInt m.barY)
     (Int32.ofInt finalW) (Int32.ofInt st.bh) 0 m.barwin X11.Above
   X11.mapWindow st.dpy trayWin
-  X11.mapSubwindows st.dpy trayWin
   X11.setForeground st.dpy st.drw.gc st.schemes.norm.bgPixel
   X11.fillRectangle st.dpy trayWin st.drw.gc 0 0 finalW.toNat.toUInt32 st.bh.toNat.toUInt32
   X11.sync st.dpy false
@@ -985,7 +998,11 @@ def updateGeom : DwmM Bool := do
           if m.barwin != X11.noneWin then
             X11.unmapWindow st.dpy m.barwin
             X11.destroyWindow st.dpy m.barwin
-      modify fun s => { s with mons := s.mons.extract 0 nn }
+      modify fun s => {
+        s with
+        mons := s.mons.extract 0 nn
+        systrayIcons := s.systrayIcons.map fun ic => if ic.mon >= nn then { ic with mon := 0 } else ic
+      }
   | none =>
     if st.mons.isEmpty then
       modify fun s => { s with mons := #[createMon 0 0] }
@@ -1001,12 +1018,18 @@ def updateGeom : DwmM Bool := do
           if m.barwin != X11.noneWin then
             X11.unmapWindow st.dpy m.barwin
             X11.destroyWindow st.dpy m.barwin
-      modify fun s => { s with mons := s.mons.extract 0 1 }
+      modify fun s => {
+        s with
+        mons := s.mons.extract 0 1
+        systrayIcons := s.systrayIcons.map fun ic => if ic.mon >= 1 then { ic with mon := 0 } else ic
+      }
     if let some m0 ← getMon? 0 then
-      if m0.mw != st.sw || m0.mh != st.sh then
+      if m0.mx != 0 || m0.my != 0 || m0.mw != st.sw || m0.mh != st.sh then
         dirty := true
         modifyMon 0 fun mon => {
           mon with
+          mx := 0, wx := 0
+          my := 0, wy := 0
           mw := st.sw, ww := st.sw
           mh := st.sh, wh := st.sh
         }
@@ -1197,8 +1220,7 @@ partial def runAction (act : Action) (tagArg? : Option UInt32 := none) : DwmM Un
     if Config.showsystray && (← systrayToMon (some mid)) == some mid then
       if let some tw := (← get).systrayWin then
         if let some m ← getMon? mid then
-          let ty := if !m.showbar then -st.bh else if m.topbar then 0 else m.mh - st.bh
-          X11.configureWindow st.dpy tw X11.CWY 0 (Int32.ofInt ty) 0 0 0 X11.noneWin 0
+          X11.configureWindow st.dpy tw X11.CWY 0 (Int32.ofInt m.barY) 0 0 0 X11.noneWin 0
     arrange (some mid)
   | .toggleFloating =>
     let some m := st.mons[st.selmon]? | return
@@ -1208,7 +1230,8 @@ partial def runAction (act : Action) (tagArg? : Option UInt32 := none) : DwmM Un
     let newF := !c.isfloating || c.isfixed
     modifyClient selWin fun cl => { cl with isfloating := newF }
     if newF then
-      resize selWin c.x c.y c.w c.h false
+      let (_, nx, ny, nw, nh) ← applySizeHints selWin c.x c.y c.w c.h false
+      resizeClient selWin nx ny nw nh
     arrange (some st.selmon)
   | .toggleFullscr =>
     let some m := st.mons[st.selmon]? | return
@@ -1269,8 +1292,9 @@ partial def runAction (act : Action) (tagArg? : Option UInt32 := none) : DwmM Un
         let some sm := stNow.mons[stNow.selmon]? | break
         let mut nx := ocx + (mx - px.toInt)
         let mut ny := ocy + (my - py.toInt)
-        let cw := Pure.clientWidth c.w c.bw
-        let ch := Pure.clientHeight c.h c.bw
+        let bw := c.effectiveBorderWidth
+        let cw := Pure.clientWidth c.w bw
+        let ch := Pure.clientHeight c.h bw
         if Int.natAbs (sm.wx - nx) < Config.snap.toNat then nx := sm.wx
         else if Int.natAbs ((sm.wx + sm.ww) - (nx + cw)) < Config.snap.toNat then nx := sm.wx + sm.ww - cw
         if Int.natAbs (sm.wy - ny) < Config.snap.toNat then ny := sm.wy
@@ -1300,7 +1324,8 @@ partial def runAction (act : Action) (tagArg? : Option UInt32 := none) : DwmM Un
     let ocy := c0.y
     let ok ← X11.grabPointer st.dpy st.root X11.mouseMask st.cursors.resize
     if !ok then return
-    X11.warpPointer st.dpy selWin (Int32.ofInt (c0.w + c0.bw - 1)) (Int32.ofInt (c0.h + c0.bw - 1))
+    let bw0 := c0.effectiveBorderWidth
+    X11.warpPointer st.dpy selWin (Int32.ofInt (c0.w + bw0 - 1)) (Int32.ofInt (c0.h + bw0 - 1))
     let mut lastTime : X11.Time := 0
     let mask := X11.mouseMask ||| X11.ExposureMask ||| X11.SubstructureRedirectMask
     while true do
@@ -1315,8 +1340,9 @@ partial def runAction (act : Action) (tagArg? : Option UInt32 := none) : DwmM Un
         let some c := stNow.clients[selWin]? | break
         let some sm := stNow.mons[stNow.selmon]? | break
         let some cm := stNow.mons[c.mon]? | break
-        let nw := Util.maxInt (mx - ocx - 2 * c.bw + 1) 1
-        let nh := Util.maxInt (my - ocy - 2 * c.bw + 1) 1
+        let bw := c.effectiveBorderWidth
+        let nw := Util.maxInt (mx - ocx - 2 * bw + 1) 1
+        let nh := Util.maxInt (my - ocy - 2 * bw + 1) 1
         let ltHasArrange := sm.curLayout.hasArrange
         if cm.wx + nw >= sm.wx && cm.wx + nw <= sm.wx + sm.ww &&
            cm.wy + nh >= sm.wy && cm.wy + nh <= sm.wy + sm.wh then
@@ -1328,7 +1354,8 @@ partial def runAction (act : Action) (tagArg? : Option UInt32 := none) : DwmM Un
           resize selWin cNow.x cNow.y nw nh true
       | _ => pure ()
     if let some cEnd ← getClient? selWin then
-      X11.warpPointer st.dpy selWin (Int32.ofInt (cEnd.w + cEnd.bw - 1)) (Int32.ofInt (cEnd.h + cEnd.bw - 1))
+      let bwEnd := cEnd.effectiveBorderWidth
+      X11.warpPointer st.dpy selWin (Int32.ofInt (cEnd.w + bwEnd - 1)) (Int32.ofInt (cEnd.h + bwEnd - 1))
     X11.ungrabPointer st.dpy
     X11.drainEnterNotify st.dpy
     if let some cEnd ← getClient? selWin then
@@ -1372,7 +1399,11 @@ partial def handleEvent (ev : X11.XEvent) : DwmM Unit := do
             break
         i := i + 1
       let ltW ← textW m.ltsymbol
-      let stw ← getSystrayWidth
+      let stMon? ← systrayToMon (some st.selmon)
+      let stw ←
+        if Config.showsystray && stMon? == some st.selmon && Config.systrayonleft == 0 then
+          getSystrayWidth
+        else pure 0
       let stW ← textW st.stext
       if hitTag then
         click := .tagBar
@@ -1398,13 +1429,15 @@ partial def handleEvent (ev : X11.XEvent) : DwmM Unit := do
     if Config.showsystray && st.systrayWin == some win && msgType == st.netatoms.systemTrayOP then
       if d1 == X11.SYSTEM_TRAY_REQUEST_DOCK then
         if d2 == X11.noneWin then return
+        if (← winToSystrayIcon d2).isSome then return
         let some trayWin := st.systrayWin | return
+        let trayMon := (← systrayToMon none).getD st.selmon
         let wa? ← X11.getWindowAttributes st.dpy d2
         let (ww, wh, wbw) := match wa? with
           | some wa => (wa.width, wa.height, wa.borderWidth)
           | none => (st.bh, st.bh, 0)
         let icon0 : Client := {
-          win := d2, mon := st.selmon
+          win := d2, mon := trayMon
           w := ww, oldw := ww, h := wh, oldh := wh, oldbw := wbw
           isfloating := true, tags := 1
         }
@@ -1420,7 +1453,7 @@ partial def handleEvent (ev : X11.XEvent) : DwmM Unit := do
         let _ ← sendEvent d2 st.xatoms.xembed X11.StructureNotifyMask X11.currentTime X11.XEMBED_WINDOW_ACTIVATE 0 trayWin X11.XEMBED_EMBEDDED_VERSION
         let _ ← sendEvent d2 st.xatoms.xembed X11.StructureNotifyMask X11.currentTime X11.XEMBED_MODALITY_ON 0 trayWin X11.XEMBED_EMBEDDED_VERSION
         X11.sync st.dpy false
-        resizeBarWin st.selmon
+        drawBar trayMon
         updateSystray
         setClientState d2 X11.NormalState
       return
@@ -1448,6 +1481,7 @@ partial def handleEvent (ev : X11.XEvent) : DwmM Unit := do
                 if c.isfullscreen then
                   resizeClient cw m.mx m.my m.mw m.mh
             resizeBarWin mid
+        updateSystray
         focus none
         arrange none
   | .configureRequest win mask x y w h bw above detail =>
@@ -1470,10 +1504,11 @@ partial def handleEvent (ev : X11.XEvent) : DwmM Unit := do
           if (mask &&& X11.CWY) != 0 then oldy := c.y; ny := m.my + y
           if (mask &&& X11.CWWidth) != 0 then oldw := c.w; nw := w
           if (mask &&& X11.CWHeight) != 0 then oldh := c.h; nh := h
+          let effBw := c.effectiveBorderWidth
           if (nx + nw) > m.mx + m.mw && c.isfloating then
-            nx := m.mx + (m.mw / 2 - Pure.clientWidth nw c.bw / 2)
+            nx := m.mx + (m.mw / 2 - Pure.clientWidth nw effBw / 2)
           if (ny + nh) > m.my + m.mh && c.isfloating then
-            ny := m.my + (m.mh / 2 - Pure.clientHeight nh c.bw / 2)
+            ny := m.my + (m.mh / 2 - Pure.clientHeight nh effBw / 2)
           modifyClient win fun cl => {
             cl with oldx, oldy, oldw, oldh, x := nx, y := ny, w := nw, h := nh
           }
@@ -1496,7 +1531,8 @@ partial def handleEvent (ev : X11.XEvent) : DwmM Unit := do
       unmanage win true
     else if (← winToSystrayIcon win).isSome then
       removeSystrayIcon win
-      resizeBarWin st.selmon
+      if let some stMon ← systrayToMon none then
+        drawBar stMon
       updateSystray
   | .enterNotify win mode detail =>
     if (mode != X11.NotifyNormal || detail == X11.NotifyInferior) && win != st.root then return
@@ -1513,7 +1549,7 @@ partial def handleEvent (ev : X11.XEvent) : DwmM Unit := do
     if count == 0 then
       let monId ← winToMon win
       drawBar monId
-      if monId == st.selmon then
+      if (← systrayToMon (some monId)) == some monId then
         updateSystray
   | .focusIn win =>
     if let some selWin := (← getSelMon?).bind (·.sel) then
@@ -1533,7 +1569,8 @@ partial def handleEvent (ev : X11.XEvent) : DwmM Unit := do
     if let some ic ← winToSystrayIcon win then
       if let some trayWin := st.systrayWin then
         let _ ← sendEvent ic.win st.xatoms.xembed X11.StructureNotifyMask X11.currentTime X11.XEMBED_WINDOW_ACTIVATE 0 trayWin X11.XEMBED_EMBEDDED_VERSION
-        resizeBarWin st.selmon
+        if let some stMon ← systrayToMon none then
+          drawBar stMon
         updateSystray
       return
     if let some wa ← X11.getWindowAttributes st.dpy win then
@@ -1557,7 +1594,8 @@ partial def handleEvent (ev : X11.XEvent) : DwmM Unit := do
         updateSystrayIconGeom win ic'.w ic'.h
       else
         updateSystrayIconState win atom
-      resizeBarWin st.selmon
+      if let some stMon ← systrayToMon none then
+        drawBar stMon
       updateSystray
       return
     if win == st.root && atom == X11.XA_WM_NAME then
@@ -1586,7 +1624,8 @@ partial def handleEvent (ev : X11.XEvent) : DwmM Unit := do
   | .resizeRequest win w h =>
     if (← winToSystrayIcon win).isSome then
       updateSystrayIconGeom win w h
-      resizeBarWin st.selmon
+      if let some stMon ← systrayToMon none then
+        drawBar stMon
       updateSystray
   | .unmapNotify win sendEv =>
     if (← winToClient win).isSome then
@@ -1594,9 +1633,10 @@ partial def handleEvent (ev : X11.XEvent) : DwmM Unit := do
         setClientState win X11.WithdrawnState
       else
         unmanage win false
-    else if (← winToSystrayIcon win).isSome then
-      X11.mapRaised st.dpy win
-      updateSystray
+    else if let some ic ← winToSystrayIcon win then
+      if ic.tags != 0 then
+        X11.mapRaised st.dpy win
+        updateSystray
   | .buttonRelease .. => pure ()
   | .other _ _ => pure ()
 
@@ -1613,12 +1653,12 @@ def scan : DwmM Unit := do
           manage w wa
   for w in wins do
     if let some wa ← X11.getWindowAttributes st.dpy w then
-      if (← X11.getTransientForHint st.dpy w).isSome then
+      if !wa.overrideRedirect && (← winToClient w).isNone && (← X11.getTransientForHint st.dpy w).isSome then
         let state ← X11.getState st.dpy w st.wmatoms.state
         if wa.mapState == X11.IsViewable || state == X11.IconicState then
           manage w wa
 
-def runAutostart : IO Unit := do
+def runAutostart (dpy : X11.Display) : IO Unit := do
   let some home ← IO.getEnv "HOME" | return
   let xdg? ← IO.getEnv "XDG_DATA_HOME"
   let mut pathPfx :=
@@ -1629,29 +1669,19 @@ def runAutostart : IO Unit := do
     pathPfx := s!"{home}/.dwm"
   let blockPath := s!"{pathPfx}/autostart_blocking"
   if ← X11.isExecutable blockPath then
-    try
-      let _ ← IO.Process.output { cmd := "/bin/sh", args := #["-c", blockPath] }
-    catch e =>
-      IO.eprintln s!"autostart error: {blockPath}: {e}"
+    let _ ← X11.spawnWait dpy #[blockPath]
   let asyncPath := s!"{pathPfx}/autostart"
   if ← X11.isExecutable asyncPath then
-    try
-      let _ ← IO.Process.spawn {
-        cmd := "/bin/sh", args := #["-c", s!"\"{asyncPath}\" &"]
-        stdin := .null, stdout := .null, stderr := .null
-      }
-    catch e =>
-      IO.eprintln s!"autostart error: {asyncPath}: {e}"
+    X11.spawn dpy #[asyncPath]
 
 def cleanup : DwmM Unit := do
   runAction (.view 0xFFFFFFFF)
   let st ← get
   for mid in [0:st.mons.size] do
     modifyMon mid fun m => m.setCurLayout .floating
-    while true do
-      let some m ← getMon? mid | break
-      let sw :: _ := m.stack | break
-      unmanage sw false
+    if let some m ← getMon? mid then
+      for sw in m.stack do
+        unmanage sw false
   X11.ungrabKey st.dpy X11.anyKey X11.anyModifier st.root
   for m in (← get).mons do
     if m.barwin != X11.noneWin then
@@ -1725,7 +1755,7 @@ def dwmMain (args : List String) : IO UInt32 := do
     wmName := ← X11.internAtom dpy "_NET_WM_NAME"
     wmState := ← X11.internAtom dpy "_NET_WM_STATE"
     wmCheck := ← X11.internAtom dpy "_NET_SUPPORTING_WM_CHECK"
-    systemTray := ← X11.internAtom dpy "_NET_SYSTEM_TRAY_S0"
+    systemTray := ← X11.internAtom dpy s!"_NET_SYSTEM_TRAY_S{screen}"
     systemTrayOP := ← X11.internAtom dpy "_NET_SYSTEM_TRAY_OPCODE"
     systemTrayOrientation := ← X11.internAtom dpy "_NET_SYSTEM_TRAY_ORIENTATION"
     systemTrayOrientationHorz := ← X11.internAtom dpy "_NET_SYSTEM_TRAY_ORIENTATION_HORZ"
@@ -1801,7 +1831,7 @@ def dwmMain (args : List String) : IO UInt32 := do
     grabKeys
     focus none
     scan
-    runAutostart
+    runAutostart dpy
     runLoop
     cleanup
   ).run initState

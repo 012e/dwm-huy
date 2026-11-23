@@ -273,11 +273,19 @@ partial def text (drw : Drw) (x y : Int) (w h lpad : Nat) (str : String)
       curX := curX + Int.ofNat ew
       remW := remW - ew
 
-    if utf8Err && (!render || invalidW < remW) then
-      if render then
-        let _ ← text drw curX y remW h 0 "\uFFFD" invert
-      curX := curX + Int.ofNat invalidW
-      remW := remW - invalidW
+    if utf8Err then
+      let iw ← do
+        if invalidW != 0 then pure invalidW
+        else
+          let w0 ← text drw 0 0 0 0 0 "\uFFFD" false
+          let wNat := w0.toNat
+          drw.invalidWidth.set wNat
+          pure wNat
+      if !render || iw < remW then
+        if render then
+          let _ ← text drw curX y remW h 0 "\uFFFD" invert
+        curX := curX + Int.ofNat iw
+        remW := remW - iw
 
     if render && overflow then
       let _ ← text drw ellipsisX y ellipsisRemW h 0 "..." invert
@@ -290,11 +298,11 @@ partial def text (drw : Drw) (x y : Int) (w h lpad : Nat) (str : String)
       charexists := false
       usedFontIdx := ni
     else
-      charexists := true
       let (cp, _, _) := Util.utf8Decode bytes pos
       let (h0, h1) := nomatchHash cp
       let nm ← drw.nomatches.get
       if nm.getD h0 0 == cp || nm.getD h1 0 == cp then
+        charexists := true
         usedFontIdx := 0
       else
         let mut matched := false
@@ -315,9 +323,12 @@ partial def text (drw : Drw) (x y : Int) (w h lpad : Nat) (str : String)
               matched := true
             else
               X11.xftFontClose drw.dpy fbXf
-        if !matched then
+        if matched then
+          charexists := false
+        else
           let slot := if nm.getD h0 0 != 0 then h1 else h0
           drw.nomatches.set (nm.set! slot cp)
+          charexists := true
           usedFontIdx := 0
 
   if let some xd := dOpt then
