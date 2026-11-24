@@ -115,32 +115,59 @@ impl<B: X11Backend> WindowManager<B> {
         let lrpad = font_h;
         let bh = font_h + 2;
 
-        let utf8string = x11.intern_atom("UTF8_STRING", false);
+        let systray_atom_name = format!("_NET_SYSTEM_TRAY_S{screen}");
+        let atoms = x11.intern_atoms(
+            &[
+                "UTF8_STRING",
+                "WM_PROTOCOLS",
+                "WM_DELETE_WINDOW",
+                "WM_STATE",
+                "WM_TAKE_FOCUS",
+                "_NET_SUPPORTED",
+                "_NET_WM_NAME",
+                "_NET_WM_STATE",
+                "_NET_SUPPORTING_WM_CHECK",
+                &systray_atom_name,
+                "_NET_SYSTEM_TRAY_OPCODE",
+                "_NET_SYSTEM_TRAY_ORIENTATION",
+                "_NET_SYSTEM_TRAY_ORIENTATION_HORZ",
+                "_NET_WM_STATE_FULLSCREEN",
+                "_NET_ACTIVE_WINDOW",
+                "_NET_WM_WINDOW_TYPE",
+                "_NET_WM_WINDOW_TYPE_DIALOG",
+                "_NET_CLIENT_LIST",
+                "MANAGER",
+                "_XEMBED",
+                "_XEMBED_INFO",
+            ],
+            false,
+        );
+        let utf8string = atoms[0];
         let wmatoms = WmAtoms {
-            protocols: x11.intern_atom("WM_PROTOCOLS", false),
-            delete: x11.intern_atom("WM_DELETE_WINDOW", false),
-            state: x11.intern_atom("WM_STATE", false),
-            take_focus: x11.intern_atom("WM_TAKE_FOCUS", false),
+            protocols: atoms[1],
+            delete: atoms[2],
+            state: atoms[3],
+            take_focus: atoms[4],
         };
         let netatoms = NetAtoms {
-            supported: x11.intern_atom("_NET_SUPPORTED", false),
-            wm_name: x11.intern_atom("_NET_WM_NAME", false),
-            wm_state: x11.intern_atom("_NET_WM_STATE", false),
-            wm_check: x11.intern_atom("_NET_SUPPORTING_WM_CHECK", false),
-            system_tray: x11.intern_atom(&format!("_NET_SYSTEM_TRAY_S{screen}"), false),
-            system_tray_op: x11.intern_atom("_NET_SYSTEM_TRAY_OPCODE", false),
-            system_tray_orientation: x11.intern_atom("_NET_SYSTEM_TRAY_ORIENTATION", false),
-            system_tray_orientation_horz: x11.intern_atom("_NET_SYSTEM_TRAY_ORIENTATION_HORZ", false),
-            wm_fullscreen: x11.intern_atom("_NET_WM_STATE_FULLSCREEN", false),
-            active_window: x11.intern_atom("_NET_ACTIVE_WINDOW", false),
-            wm_window_type: x11.intern_atom("_NET_WM_WINDOW_TYPE", false),
-            wm_window_type_dialog: x11.intern_atom("_NET_WM_WINDOW_TYPE_DIALOG", false),
-            client_list: x11.intern_atom("_NET_CLIENT_LIST", false),
+            supported: atoms[5],
+            wm_name: atoms[6],
+            wm_state: atoms[7],
+            wm_check: atoms[8],
+            system_tray: atoms[9],
+            system_tray_op: atoms[10],
+            system_tray_orientation: atoms[11],
+            system_tray_orientation_horz: atoms[12],
+            wm_fullscreen: atoms[13],
+            active_window: atoms[14],
+            wm_window_type: atoms[15],
+            wm_window_type_dialog: atoms[16],
+            client_list: atoms[17],
         };
         let xatoms = XAtoms {
-            manager: x11.intern_atom("MANAGER", false),
-            xembed: x11.intern_atom("_XEMBED", false),
-            xembed_info: x11.intern_atom("_XEMBED_INFO", false),
+            manager: atoms[18],
+            xembed: atoms[19],
+            xembed_info: atoms[20],
         };
 
         let wmcheckwin = x11.create_simple_window(root, 0, 0, 1, 1, 0, 0, 0);
@@ -175,7 +202,6 @@ impl<B: X11Backend> WindowManager<B> {
             | STRUCTURE_NOTIFY_MASK
             | PROPERTY_CHANGE_MASK;
         x11.change_window_root_attrs(root, root_mask, CursorKind::Normal);
-        x11.select_input(root, root_mask);
 
         let init_mon = create_mon(0, 0, &cfg);
         let mut wm = Self {
@@ -203,9 +229,12 @@ impl<B: X11Backend> WindowManager<B> {
         };
 
         wm.update_geom();
-        wm.update_systray();
         wm.update_bars();
-        wm.update_status();
+        wm.stext = wm
+            .x11
+            .get_text_prop(root, XA_WM_NAME)
+            .unwrap_or_else(|| format!("dwm-{}", util::VERSION));
+        wm.update_systray();
         wm.grab_keys();
         wm.focus(None);
         wm
@@ -959,7 +988,12 @@ impl<B: X11Backend> WindowManager<B> {
     pub fn grab_keys(&mut self) {
         self.update_numlock_mask();
         let nl = self.numlockmask;
-        let modifiers = [0, LOCK_MASK, nl, nl | LOCK_MASK];
+        let mod_buf = [0, LOCK_MASK, nl, nl | LOCK_MASK];
+        let modifiers: &[u32] = if nl == 0 || nl == LOCK_MASK {
+            &mod_buf[..2]
+        } else {
+            &mod_buf
+        };
         let root = self.x11.root();
         self.x11.ungrab_key(ANY_KEY, ANY_MODIFIER, root);
         let (start_code, skip, syms) = self.x11.get_keyboard_mapping();
@@ -967,13 +1001,17 @@ impl<B: X11Backend> WindowManager<B> {
             return;
         }
         let num_codes = syms.len() / (skip as usize);
+        let mut grabbed = std::collections::HashSet::with_capacity(self.cfg.keys.len() * modifiers.len());
         for idx in 0..num_codes {
             let k = start_code + idx as u32;
             let ks = syms[idx * (skip as usize)];
             for kb in &self.cfg.keys {
                 if kb.keysym == ks {
-                    for &m in &modifiers {
-                        self.x11.grab_key(k, kb.modifier | m, root);
+                    for &m in modifiers {
+                        let combo = kb.modifier | m;
+                        if grabbed.insert((k, combo)) {
+                            self.x11.grab_key(k, combo, root);
+                        }
                     }
                 }
             }
@@ -1579,7 +1617,6 @@ impl<B: X11Backend> WindowManager<B> {
                         STRUCTURE_NOTIFY_MASK,
                         [CURRENT_TIME, self.netatoms.system_tray, tw, 0, 0],
                     );
-                    self.x11.sync(false);
                     self.systray_win = Some(tw);
                     tw
                 } else {
@@ -1793,8 +1830,10 @@ impl<B: X11Backend> WindowManager<B> {
         if dirty {
             self.selmon = 0;
             self.last_motion_mon = None;
-            let root = self.x11.root();
-            self.selmon = self.win_to_mon(root);
+            if self.mons.len() > 1 {
+                let root = self.x11.root();
+                self.selmon = self.win_to_mon(root);
+            }
         }
         dirty
     }
@@ -2950,27 +2989,36 @@ impl<B: X11Backend> WindowManager<B> {
     pub fn scan(&mut self) {
         let root = self.x11.root();
         let wins = self.x11.query_tree(root);
+        let mut transients = Vec::new();
         for &w in &wins {
-            if let Some(wa) = self.x11.get_window_attributes(w)
-                && !wa.override_redirect
-                && self.x11.get_transient_for_hint(w).is_none()
+            if w == self.wmcheckwin
+                || self.systray_win == Some(w)
+                || self.mons.iter().any(|m| m.barwin == w)
             {
-                let state = self.x11.get_state(w, self.wmatoms.state);
-                if wa.map_state == IS_VIEWABLE || state == ICONIC_STATE {
-                    self.manage(w, wa);
-                }
+                continue;
+            }
+            let Some(wa) = self.x11.get_window_attributes(w) else {
+                continue;
+            };
+            if wa.override_redirect {
+                continue;
+            }
+            if self.x11.get_transient_for_hint(w).is_some() {
+                transients.push((w, wa));
+                continue;
+            }
+            if wa.map_state == IS_VIEWABLE
+                || self.x11.get_state(w, self.wmatoms.state) == ICONIC_STATE
+            {
+                self.manage(w, wa);
             }
         }
-        for &w in &wins {
-            if let Some(wa) = self.x11.get_window_attributes(w)
-                && !wa.override_redirect
-                && !self.clients.contains_key(&w)
-                && self.x11.get_transient_for_hint(w).is_some()
+        for (w, wa) in transients {
+            if !self.clients.contains_key(&w)
+                && (wa.map_state == IS_VIEWABLE
+                    || self.x11.get_state(w, self.wmatoms.state) == ICONIC_STATE)
             {
-                let state = self.x11.get_state(w, self.wmatoms.state);
-                if wa.map_state == IS_VIEWABLE || state == ICONIC_STATE {
-                    self.manage(w, wa);
-                }
+                self.manage(w, wa);
             }
         }
     }
@@ -3016,7 +3064,6 @@ impl<B: X11Backend> WindowManager<B> {
 
     /// Main X11 event loop.
     pub fn run_loop(&mut self) {
-        self.x11.sync(false);
         while self.running {
             let Some(ev) = self.x11.next_event() else {
                 break;

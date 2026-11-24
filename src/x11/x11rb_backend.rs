@@ -233,6 +233,9 @@ pub struct X11rbBackend {
     kbd_min_keycode: u32,
     kbd_keysyms_per_keycode: u32,
     kbd_keysyms: Vec<KeySym>,
+    modmap_per_mod: usize,
+    modmap_keycodes: Vec<u8>,
+    modmap_cached: bool,
 }
 
 impl X11rbBackend {
@@ -265,6 +268,32 @@ impl X11rbBackend {
         }
 
         let mut drw = Drw::create(Arc::clone(&conn), screen_num, root, sw, sh);
+
+        // Pipeline cursor creation, WM_PROTOCOLS intern, and keyboard mapping fetch
+        // before font loading so the X server processes them while we read font bytes.
+        let (cur_normal, cur_resize, cur_move) = if let Ok(fid) = conn.generate_id() {
+            let _ = conn.open_font(fid, b"cursor");
+            let c_norm = create_font_cursor(&conn, fid, XC_LEFT_PTR);
+            let c_res = create_font_cursor(&conn, fid, XC_SIZING);
+            let c_mov = create_font_cursor(&conn, fid, XC_FLEUR);
+            let _ = conn.close_font(fid);
+            (c_norm, c_res, c_mov)
+        } else {
+            (0, 0, 0)
+        };
+
+        let wm_protocols_cookie = conn.intern_atom(false, b"WM_PROTOCOLS").ok();
+        let min_kc = conn.setup().min_keycode;
+        let max_kc = conn.setup().max_keycode;
+        let kbd_cookie = if max_kc >= min_kc {
+            conn.get_keyboard_mapping(min_kc, max_kc - min_kc + 1).ok()
+        } else {
+            None
+        };
+        let modmap_cookie = conn.get_modifier_mapping().ok();
+        let _ = conn.prefetch_extension_information(xinerama::X11_EXTENSION_NAME);
+        let _ = conn.flush();
+
         if drw.fontset_create(&cfg.fonts) == 0 {
             return Err(X11Error::NoFontsLoaded);
         }
@@ -280,24 +309,27 @@ impl X11rbBackend {
             &cfg.sel_colors.2,
         )?;
 
-        let (cur_normal, cur_resize, cur_move) = if let Ok(fid) = conn.generate_id() {
-            let _ = conn.open_font(fid, b"cursor");
-            let c_norm = create_font_cursor(&conn, fid, XC_LEFT_PTR);
-            let c_res = create_font_cursor(&conn, fid, XC_SIZING);
-            let c_mov = create_font_cursor(&conn, fid, XC_FLEUR);
-            let _ = conn.close_font(fid);
-            (c_norm, c_res, c_mov)
-        } else {
-            (0, 0, 0)
-        };
-
-        let wm_protocols_atom = conn
-            .intern_atom(false, b"WM_PROTOCOLS")
-            .ok()
+        let wm_protocols_atom = wm_protocols_cookie
             .and_then(|c| c.reply().ok())
             .map_or(0, |r| r.atom);
 
-        let mut backend = Self {
+        let (kbd_min_keycode, kbd_keysyms_per_keycode, kbd_keysyms) = kbd_cookie
+            .and_then(|c| c.reply().ok())
+            .map_or((0, 0, Vec::new()), |reply| {
+                (
+                    u32::from(min_kc),
+                    u32::from(reply.keysyms_per_keycode),
+                    reply.keysyms.into_iter().map(u64::from).collect(),
+                )
+            });
+
+        let (modmap_per_mod, modmap_keycodes, modmap_cached) = modmap_cookie
+            .and_then(|c| c.reply().ok())
+            .map_or((0, Vec::new(), false), |reply| {
+                (usize::from(reply.keycodes_per_modifier()), reply.keycodes, true)
+            });
+
+        let backend = Self {
             conn,
             screen_num,
             root,
@@ -311,11 +343,13 @@ impl X11rbBackend {
             error_mode: ErrorHandlerMode::Normal,
             pending_events: VecDeque::new(),
             wm_protocols_atom,
-            kbd_min_keycode: 0,
-            kbd_keysyms_per_keycode: 0,
-            kbd_keysyms: Vec::new(),
+            kbd_min_keycode,
+            kbd_keysyms_per_keycode,
+            kbd_keysyms,
+            modmap_per_mod,
+            modmap_keycodes,
+            modmap_cached,
         };
-        backend.reload_keyboard_mapping();
         let _ = backend.conn.flush();
         Ok(backend)
     }
@@ -472,6 +506,21 @@ impl X11Backend for X11rbBackend {
             .ok()
             .and_then(|c| c.reply().ok())
             .map_or(0, |r| u64::from(r.atom))
+    }
+
+    fn intern_atoms(&mut self, names: &[&str], only_if_exists: bool) -> Vec<Atom> {
+        let cookies: Vec<_> = names
+            .iter()
+            .map(|name| self.conn.intern_atom(only_if_exists, name.as_bytes()).ok())
+            .collect();
+        cookies
+            .into_iter()
+            .map(|cookie| {
+                cookie
+                    .and_then(|c| c.reply().ok())
+                    .map_or(0, |r| u64::from(r.atom))
+            })
+            .collect()
     }
 
     fn set_error_handler_mode(&mut self, mode: ErrorHandlerMode) {
@@ -813,7 +862,9 @@ impl X11Backend for X11rbBackend {
     }
 
     fn get_keyboard_mapping(&mut self) -> (u32, u32, Vec<KeySym>) {
-        self.reload_keyboard_mapping();
+        if self.kbd_keysyms.is_empty() {
+            self.reload_keyboard_mapping();
+        }
         (
             self.kbd_min_keycode,
             self.kbd_keysyms_per_keycode,
@@ -822,13 +873,19 @@ impl X11Backend for X11rbBackend {
     }
 
     fn get_modifier_mapping(&mut self) -> (usize, Vec<u8>) {
+        if self.modmap_cached {
+            return (self.modmap_per_mod, self.modmap_keycodes.clone());
+        }
         let Ok(cookie) = self.conn.get_modifier_mapping() else {
             return (0, Vec::new());
         };
         let Ok(reply) = cookie.reply() else {
             return (0, Vec::new());
         };
-        (usize::from(reply.keycodes_per_modifier()), reply.keycodes)
+        self.modmap_per_mod = usize::from(reply.keycodes_per_modifier());
+        self.modmap_keycodes = reply.keycodes;
+        self.modmap_cached = true;
+        (self.modmap_per_mod, self.modmap_keycodes.clone())
     }
 
     fn keysym_to_keycode(&mut self, ks: KeySym) -> u8 {
@@ -864,6 +921,7 @@ impl X11Backend for X11rbBackend {
         _first_keycode: u32,
         _count: u32,
     ) {
+        self.modmap_cached = false;
         self.reload_keyboard_mapping();
     }
 
@@ -1236,11 +1294,14 @@ impl X11Backend for X11rbBackend {
             .extension_information(xinerama::X11_EXTENSION_NAME)
             .ok()??;
         let _ = ext;
-        let active = xinerama::is_active(&*self.conn).ok()?.reply().ok()?;
+        let active_cookie = xinerama::is_active(&*self.conn).ok()?;
+        let screens_cookie = xinerama::query_screens(&*self.conn).ok()?;
+        let active = active_cookie.reply().ok()?;
+        let screens_res = screens_cookie.reply();
         if active.state == 0 {
             return None;
         }
-        let screens = xinerama::query_screens(&*self.conn).ok()?.reply().ok()?;
+        let screens = screens_res.ok()?;
         if screens.screen_info.is_empty() {
             return None;
         }

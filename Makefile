@@ -29,6 +29,9 @@ test:
 e2e:
 	python3 scripts/e2e.py
 
+bench:
+	python3 scripts/bench_startup.py
+
 spawn:
 	python3 scripts/spawn.py
 
@@ -58,4 +61,4 @@ uninstall:
 		rm -f "$(USER_HOME)/.local/share/dwm"; \
 	fi
 
-.PHONY: all dwm dwmbar transient test e2e spawn clean install uninstall
+.PHONY: all dwm dwmbar transient test e2e bench spawn clean install uninstall

@@ -2,12 +2,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use fontdb::{Database, Family, ID as FontId, Query, Source as FontSource, Style, Weight};
+use swash::proxy::{CharmapProxy, MetricsProxy};
 use swash::scale::image::{Content, Image as GlyphImage};
 use swash::scale::{Render, ScaleContext, Source as SwashSource, StrikeWith};
-use swash::FontRef;
+use swash::{CacheKey, FontDataRef, FontRef, StringId};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::xproto::{
     CapStyle, ChangeGCAux, ConnectionExt, CoordMode, CreateGCAux, ImageFormat, ImageOrder,
@@ -43,7 +46,10 @@ pub struct ColorScheme {
 /// and rasterized glyph caches.
 pub struct Fnt {
     data: Arc<Vec<u8>>,
-    index: u32,
+    offset: u32,
+    key: CacheKey,
+    charmap_proxy: CharmapProxy,
+    metrics_proxy: MetricsProxy,
     px_size: f32,
     pub h: i32,
     pub ascent: i32,
@@ -54,38 +60,45 @@ pub struct Fnt {
 }
 
 impl Fnt {
-    fn font_ref(&self) -> Option<FontRef<'_>> {
-        FontRef::from_index(&self.data, self.index as usize)
+    #[inline]
+    fn font_ref(&self) -> FontRef<'_> {
+        FontRef {
+            data: &self.data,
+            offset: self.offset,
+            key: self.key,
+        }
     }
 
     fn lookup_cp(&mut self, cp: u32) -> (u16, f32) {
         if let Some(&entry) = self.charmap_cache.get(&cp) {
             return entry;
         }
-        let entry = self.font_ref().map_or((0, 0.0), |fr| {
-            let gid = fr.charmap().map(cp);
-            let adv = fr.glyph_metrics(&[]).scale(self.px_size).advance_width(gid);
-            (gid, adv)
-        });
+        let fr = self.font_ref();
+        let gid = self.charmap_proxy.materialize(&fr).map(cp);
+        let adv = self
+            .metrics_proxy
+            .materialize_glyph_metrics(&fr, &[])
+            .scale(self.px_size)
+            .advance_width(gid);
+        let entry = (gid, adv);
         self.charmap_cache.insert(cp, entry);
         entry
     }
 
     fn render_glyph(&mut self, scale_ctx: &mut ScaleContext, gid: u16) -> Option<&GlyphImage> {
         if !self.glyph_cache.contains_key(&gid) {
-            let rendered = self.font_ref().and_then(|fr| {
-                let mut scaler = scale_ctx
-                    .builder(fr)
-                    .size(self.px_size)
-                    .hint(true)
-                    .build();
-                let renderer = Render::new(&[
-                    SwashSource::ColorOutline(0),
-                    SwashSource::ColorBitmap(StrikeWith::BestFit),
-                    SwashSource::Outline,
-                ]);
-                renderer.render(&mut scaler, gid)
-            });
+            let fr = self.font_ref();
+            let mut scaler = scale_ctx
+                .builder(fr)
+                .size(self.px_size)
+                .hint(true)
+                .build();
+            let renderer = Render::new(&[
+                SwashSource::ColorOutline(0),
+                SwashSource::ColorBitmap(StrikeWith::BestFit),
+                SwashSource::Outline,
+            ]);
+            let rendered = renderer.render(&mut scaler, gid);
             self.glyph_cache.insert(gid, rendered);
         }
         self.glyph_cache.get(&gid).and_then(Option::as_ref)
@@ -322,6 +335,273 @@ fn parse_font_spec(spec: &str) -> ParsedFontSpec<'_> {
     }
 }
 
+fn is_generic_family(fam: &str) -> bool {
+    matches!(
+        fam.to_ascii_lowercase().as_str(),
+        "monospace" | "mono" | "sans" | "sans-serif" | "serif" | "cursive" | "fantasy"
+    )
+}
+
+fn normalize_font_token(s: &str) -> String {
+    s.bytes()
+        .filter(|b| b.is_ascii_alphanumeric())
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect()
+}
+
+fn is_font_file_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("ttf")
+                || ext.eq_ignore_ascii_case("otf")
+                || ext.eq_ignore_ascii_case("ttc")
+                || ext.eq_ignore_ascii_case("otc")
+        })
+}
+
+fn font_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::with_capacity(4);
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        dirs.push(PathBuf::from(xdg).join("fonts"));
+    } else if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        dirs.push(PathBuf::from(&home).join(".local/share/fonts"));
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        dirs.push(PathBuf::from(home).join(".fonts"));
+    }
+    dirs.push(PathBuf::from("/usr/local/share/fonts"));
+    dirs.push(PathBuf::from("/usr/share/fonts"));
+    dirs
+}
+
+fn score_filename_suffix(suffix: &str, weight: Weight, style: Style) -> u8 {
+    let has_italic = suffix.contains("italic");
+    let has_oblique = suffix.contains("oblique");
+    let has_bold = suffix.contains("bold");
+    let has_extra = suffix.contains("extra")
+        || suffix.contains("semi")
+        || suffix.contains("demi")
+        || suffix.contains("ultra");
+    let has_other_weight = suffix.contains("light")
+        || suffix.contains("thin")
+        || suffix.contains("medium")
+        || suffix.contains("heavy")
+        || suffix.contains("black");
+
+    match (weight, style) {
+        (Weight::NORMAL, Style::Normal) => {
+            if suffix.is_empty() || suffix == "regular" || suffix == "normal" {
+                0
+            } else if !has_bold && !has_italic && !has_oblique && !has_other_weight && !has_extra {
+                1
+            } else if suffix.ends_with("regular") {
+                2
+            } else {
+                4
+            }
+        }
+        (Weight::BOLD, Style::Normal) => {
+            if suffix == "bold" || (has_bold && !has_italic && !has_oblique && !has_extra) {
+                0
+            } else if has_bold && !has_italic && !has_oblique {
+                2
+            } else {
+                4
+            }
+        }
+        (Weight::NORMAL, Style::Italic) => {
+            if suffix == "italic" || (has_italic && !has_bold && !has_other_weight) {
+                0
+            } else if has_italic {
+                2
+            } else {
+                4
+            }
+        }
+        (Weight::BOLD, Style::Italic) => {
+            if suffix == "bolditalic" || (has_bold && has_italic && !has_extra) {
+                0
+            } else if has_bold && has_italic {
+                2
+            } else {
+                4
+            }
+        }
+        (_, Style::Oblique) => {
+            if has_oblique {
+                0
+            } else {
+                3
+            }
+        }
+        _ => 2,
+    }
+}
+
+fn strip_normalized_prefix<'a>(stem: &'a str, norm_prefix: &[u8]) -> Option<&'a str> {
+    let bytes = stem.as_bytes();
+    let mut pi = 0usize;
+    let mut si = 0usize;
+    while pi < norm_prefix.len() {
+        while si < bytes.len() && !bytes[si].is_ascii_alphanumeric() {
+            si += 1;
+        }
+        if si >= bytes.len() || bytes[si].to_ascii_lowercase() != norm_prefix[pi] {
+            return None;
+        }
+        si += 1;
+        pi += 1;
+    }
+    Some(&stem[si..])
+}
+
+fn swash_str_eq_ignore_ascii_case(s: swash::LocalizedString<'_>, target: &str) -> bool {
+    let mut chars = s.chars();
+    for tc in target.chars() {
+        let Some(sc) = chars.next() else {
+            return false;
+        };
+        if !sc.eq_ignore_ascii_case(&tc) {
+            return false;
+        }
+    }
+    chars.next().is_none()
+}
+
+fn swash_face_matches(fr: &FontRef<'_>, parsed: &ParsedFontSpec<'_>) -> bool {
+    let family_match = fr.localized_strings().any(|s| {
+        matches!(
+            s.id(),
+            StringId::Family | StringId::TypographicFamily | StringId::WwsFamily
+        ) && swash_str_eq_ignore_ascii_case(s, parsed.family)
+    });
+    if !family_match {
+        return false;
+    }
+    let attrs = fr.attributes();
+    let style_ok = matches!(
+        (parsed.style, attrs.style()),
+        (Style::Normal, swash::Style::Normal)
+            | (Style::Italic, swash::Style::Italic)
+            | (Style::Oblique, swash::Style::Oblique(_))
+    );
+    if !style_ok {
+        return false;
+    }
+    (i32::from(attrs.weight().0) - i32::from(parsed.weight.0)).abs() <= 50
+}
+
+fn collect_font_candidates(
+    dir: &Path,
+    norm_family: &[u8],
+    weight: Weight,
+    style: Style,
+    out: &mut Vec<(u8, usize, PathBuf)>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_dir() {
+            collect_font_candidates(&path, norm_family, weight, style, out);
+        } else if (ft.is_file() || ft.is_symlink()) && is_font_file_ext(&path) {
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if let Some(raw_suffix) = strip_normalized_prefix(stem, norm_family) {
+                let norm_suffix = normalize_font_token(raw_suffix);
+                let score = score_filename_suffix(&norm_suffix, weight, style);
+                out.push((score, norm_family.len() + norm_suffix.len(), path));
+            }
+        }
+    }
+}
+
+/// Pure-Rust fast font lookup scanning only filenames in standard font directories
+/// and verifying candidate faces with `swash` without scanning all system fonts.
+fn find_font_direct(parsed: &ParsedFontSpec<'_>) -> Option<(PathBuf, u32, Arc<Vec<u8>>)> {
+    let norm_family = normalize_font_token(parsed.family);
+    if norm_family.is_empty() {
+        return None;
+    }
+    let norm_bytes = norm_family.as_bytes();
+    let mut candidates = Vec::new();
+    for dir in font_search_dirs() {
+        candidates.clear();
+        collect_font_candidates(&dir, norm_bytes, parsed.weight, parsed.style, &mut candidates);
+        if candidates.is_empty() {
+            continue;
+        }
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        for (_, _, path) in candidates.iter().take(8) {
+            let Ok(raw) = fs::read(path) else {
+                continue;
+            };
+            let data = Arc::new(raw);
+            let Some(fdr) = FontDataRef::new(&data) else {
+                continue;
+            };
+            for (idx, fr) in fdr.fonts().enumerate() {
+                if swash_face_matches(&fr, parsed) {
+                    return Some((path.clone(), idx as u32, data));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn fc_pattern_for_spec(parsed: &ParsedFontSpec<'_>) -> String {
+    let mut pat = parsed.family.to_string();
+    match parsed.weight {
+        Weight::BOLD => pat.push_str(":weight=bold"),
+        Weight::MEDIUM => pat.push_str(":weight=medium"),
+        Weight::LIGHT => pat.push_str(":weight=light"),
+        _ => {}
+    }
+    match parsed.style {
+        Style::Italic => pat.push_str(":slant=italic"),
+        Style::Oblique => pat.push_str(":slant=oblique"),
+        Style::Normal => {}
+    }
+    pat
+}
+
+/// Resolve a Fontconfig pattern using `fc-match` (backed by Fontconfig's binary cache).
+/// Returns `Some((families_csv, file_path, face_index))` if `fc-match` succeeded.
+fn fc_match_query(pattern: &str) -> Option<(String, PathBuf, u32)> {
+    let output = Command::new("fc-match")
+        .args(["-f", "%{family}\t%{file}\t%{index}\n", pattern])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let line = String::from_utf8(output.stdout).ok()?;
+    let line = line.trim_end_matches(['\r', '\n']);
+    let mut parts = line.split('\t');
+    let families = parts.next()?.to_string();
+    let file = parts.next()?;
+    let index = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    if file.is_empty() {
+        return None;
+    }
+    Some((families, PathBuf::from(file), index))
+}
+
 fn parse_hex_color(s: &str) -> Option<(u8, u8, u8)> {
     let hex = s.strip_prefix('#')?;
     match hex.len() {
@@ -416,9 +696,10 @@ pub struct Drw {
     visual: VisualFormat,
     drawable: u32,
     gc: u32,
-    fontdb: Database,
+    fontdb: Option<Database>,
+    loaded_faces: HashSet<(PathBuf, u32)>,
     loaded_face_ids: HashSet<FontId>,
-    fallback: FallbackBuckets,
+    fallback: Option<FallbackBuckets>,
     primary_px_size: f32,
     scale_ctx: ScaleContext,
     fonts: Vec<Fnt>,
@@ -456,10 +737,6 @@ impl Drw {
             let _ = conn.create_gc(gc, root_u32, &gc_aux);
         }
 
-        let mut fontdb = Database::new();
-        fontdb.load_system_fonts();
-        let fallback = FallbackBuckets::from_db(&fontdb);
-
         Self {
             conn,
             screen_num,
@@ -469,15 +746,26 @@ impl Drw {
             visual,
             drawable,
             gc,
-            fontdb,
+            fontdb: None,
+            loaded_faces: HashSet::new(),
             loaded_face_ids: HashSet::new(),
-            fallback,
+            fallback: None,
             primary_px_size: 16.0,
             scale_ctx: ScaleContext::new(),
             fonts: Vec::new(),
             nomatches: [0; 128],
             ellipsis_width: None,
             invalid_width: None,
+        }
+    }
+
+    fn ensure_fontdb(&mut self) {
+        if self.fontdb.is_none() {
+            let mut db = Database::new();
+            db.load_system_fonts();
+            let fb = FallbackBuckets::from_db(&db);
+            self.fontdb = Some(db);
+            self.fallback = Some(fb);
         }
     }
 
@@ -522,25 +810,32 @@ impl Drw {
         }
     }
 
-    fn read_face_bytes(&self, id: FontId) -> Option<(Arc<Vec<u8>>, u32)> {
-        let face = self.fontdb.face(id)?;
+    fn read_face_bytes(&self, id: FontId) -> Option<(Arc<Vec<u8>>, u32, Option<PathBuf>)> {
+        let face = self.fontdb.as_ref()?.face(id)?;
         let index = face.index;
-        let bytes = match &face.source {
-            FontSource::Binary(data) => Arc::new(data.as_ref().as_ref().to_vec()),
-            FontSource::File(path) => Arc::new(fs::read(path).ok()?),
+        let (bytes, path) = match &face.source {
+            FontSource::Binary(data) => (Arc::new(data.as_ref().as_ref().to_vec()), None),
+            FontSource::File(path) => (Arc::new(fs::read(path).ok()?), Some(path.clone())),
         };
-        Some((bytes, index))
+        Some((bytes, index, path))
     }
 
     fn fnt_from_bytes(data: Arc<Vec<u8>>, index: u32, px_size: f32) -> Option<Fnt> {
         let font_ref = FontRef::from_index(&data, index as usize)?;
-        let metrics = font_ref.metrics(&[]).scale(px_size);
+        let offset = font_ref.offset;
+        let key = font_ref.key;
+        let charmap_proxy = CharmapProxy::from_font(&font_ref);
+        let metrics_proxy = MetricsProxy::from_font(&font_ref);
+        let metrics = metrics_proxy.materialize_metrics(&font_ref, &[]).scale(px_size);
         let ascent = metrics.ascent.ceil().max(1.0) as i32;
         let descent = metrics.descent.ceil().max(0.0) as i32;
         let h = (ascent + descent).max(1);
         Some(Fnt {
             data,
-            index,
+            offset,
+            key,
+            charmap_proxy,
+            metrics_proxy,
             px_size,
             h,
             ascent,
@@ -549,12 +844,14 @@ impl Drw {
         })
     }
 
-    fn build_fnt(&self, id: FontId, px_size: f32) -> Option<Fnt> {
-        let (data, index) = self.read_face_bytes(id)?;
-        Self::fnt_from_bytes(data, index, px_size)
+    fn build_fnt(&self, id: FontId, px_size: f32) -> Option<(Fnt, Option<(PathBuf, u32)>)> {
+        let (data, index, path) = self.read_face_bytes(id)?;
+        let fnt = Self::fnt_from_bytes(data, index, px_size)?;
+        Some((fnt, path.map(|p| (p, index))))
     }
 
     fn query_font_spec(&self, parsed: &ParsedFontSpec<'_>) -> Option<FontId> {
+        let db = self.fontdb.as_ref()?;
         let fam = parsed.family;
         if fam.is_empty() {
             return None;
@@ -573,13 +870,12 @@ impl Drw {
             style: parsed.style,
             ..Query::default()
         };
-        if let Some(id) = self.fontdb.query(&query) {
+        if let Some(id) = db.query(&query) {
             return Some(id);
         }
         // Fallback: try case-insensitive family match among installed faces.
         let lower = fam.to_ascii_lowercase();
-        self.fontdb
-            .faces()
+        db.faces()
             .find(|face| {
                 face.families
                     .iter()
@@ -588,9 +884,56 @@ impl Drw {
             .map(|face| face.id)
     }
 
+    fn load_font_spec(&mut self, parsed: &ParsedFontSpec<'_>) -> Option<Fnt> {
+        if parsed.family.is_empty() {
+            return None;
+        }
+        let generic = is_generic_family(parsed.family);
+
+        // Tier 1: Pure-Rust direct filename lookup + swash verification (zero subprocesses,
+        // avoids scanning all system fonts).
+        if !generic
+            && let Some((path, index, data)) = find_font_direct(parsed)
+            && let Some(fnt) = Self::fnt_from_bytes(data, index, parsed.px_size)
+        {
+            self.loaded_faces.insert((path, index));
+            return Some(fnt);
+        }
+
+        // Tier 2: Fontconfig binary cache query via `fc-match` (fast for generic families,
+        // Fontconfig aliases, and fonts whose filename differs from their family name).
+        let fc_pat = fc_pattern_for_spec(parsed);
+        if let Some((fams, path, index)) = fc_match_query(&fc_pat) {
+            let exact_match = generic
+                || fams
+                    .split(',')
+                    .any(|f| f.trim().eq_ignore_ascii_case(parsed.family));
+            if exact_match
+                && let Ok(raw) = fs::read(&path)
+                && let Some(fnt) = Self::fnt_from_bytes(Arc::new(raw), index, parsed.px_size)
+            {
+                self.loaded_faces.insert((path, index));
+                return Some(fnt);
+            }
+            // `fc-match` succeeded and confirmed the named family is absent; don't scan all fonts.
+            return None;
+        }
+
+        // Tier 3: Lazy `fontdb` scan fallback if `fc-match` is unavailable.
+        self.ensure_fontdb();
+        let id = self.query_font_spec(parsed)?;
+        let (fnt, face_key) = self.build_fnt(id, parsed.px_size)?;
+        self.loaded_face_ids.insert(id);
+        if let Some(fk) = face_key {
+            self.loaded_faces.insert(fk);
+        }
+        Some(fnt)
+    }
+
     /// Load a set of fonts, clearing any previously loaded fonts and resetting caches.
     pub fn fontset_create(&mut self, font_names: &[String]) -> usize {
         self.fonts.clear();
+        self.loaded_faces.clear();
         self.loaded_face_ids.clear();
         let mut first_px_size: Option<f32> = None;
 
@@ -599,13 +942,10 @@ impl Drw {
             if first_px_size.is_none() {
                 first_px_size = Some(parsed.px_size);
             }
-            if let Some(id) = self.query_font_spec(&parsed)
-                && let Some(fnt) = self.build_fnt(id, parsed.px_size)
-            {
+            if let Some(fnt) = self.load_font_spec(&parsed) {
                 if self.fonts.is_empty() {
                     self.primary_px_size = parsed.px_size;
                 }
-                self.loaded_face_ids.insert(id);
                 self.fonts.push(fnt);
             }
         }
@@ -614,19 +954,41 @@ impl Drw {
         // fall back to system monospace/sans-serif like Fontconfig does.
         if self.fonts.is_empty() && !font_names.is_empty() {
             let px_size = first_px_size.unwrap_or(16.0);
-            let fallback_id = self
-                .fontdb
-                .query(&Query {
-                    families: &[Family::Monospace, Family::SansSerif, Family::Serif],
-                    ..Query::default()
-                })
-                .or_else(|| self.fallback.first_any());
-            if let Some(id) = fallback_id
-                && let Some(fnt) = self.build_fnt(id, px_size)
-            {
-                self.primary_px_size = px_size;
-                self.loaded_face_ids.insert(id);
-                self.fonts.push(fnt);
+            let mut loaded_fallback = false;
+            for generic_pat in ["monospace", "sans-serif", "serif"] {
+                if let Some((_, path, index)) = fc_match_query(generic_pat)
+                    && let Ok(raw) = fs::read(&path)
+                    && let Some(fnt) = Self::fnt_from_bytes(Arc::new(raw), index, px_size)
+                {
+                    self.primary_px_size = px_size;
+                    self.loaded_faces.insert((path, index));
+                    self.fonts.push(fnt);
+                    loaded_fallback = true;
+                    break;
+                }
+            }
+            if !loaded_fallback {
+                self.ensure_fontdb();
+                let fallback_id = self
+                    .fontdb
+                    .as_ref()
+                    .and_then(|db| {
+                        db.query(&Query {
+                            families: &[Family::Monospace, Family::SansSerif, Family::Serif],
+                            ..Query::default()
+                        })
+                    })
+                    .or_else(|| self.fallback.as_ref().and_then(FallbackBuckets::first_any));
+                if let Some(id) = fallback_id
+                    && let Some((fnt, face_key)) = self.build_fnt(id, px_size)
+                {
+                    self.primary_px_size = px_size;
+                    self.loaded_face_ids.insert(id);
+                    if let Some(fk) = face_key {
+                        self.loaded_faces.insert(fk);
+                    }
+                    self.fonts.push(fnt);
+                }
             }
         }
 
@@ -812,14 +1174,23 @@ impl Drw {
             if self.loaded_face_ids.contains(&id) {
                 continue;
             }
-            let Some((data, index)) = self.read_face_bytes(id) else {
+            let Some((data, index, path)) = self.read_face_bytes(id) else {
                 continue;
             };
+            if let Some(ref p) = path
+                && self.loaded_faces.contains(&(p.clone(), index))
+            {
+                self.loaded_face_ids.insert(id);
+                continue;
+            }
             let has_cp = FontRef::from_index(&data, index as usize)
                 .is_some_and(|fr| fr.charmap().map(cp) != 0);
             if has_cp {
                 let fnt = Self::fnt_from_bytes(data, index, px_size)?;
                 self.loaded_face_ids.insert(id);
+                if let Some(p) = path {
+                    self.loaded_faces.insert((p, index));
+                }
                 return Some(fnt);
             }
         }
@@ -827,6 +1198,29 @@ impl Drw {
     }
 
     fn match_fallback_font(&mut self, cp: u32) -> Option<Fnt> {
+        // Fast path: query Fontconfig's pre-indexed charset cache via `fc-match`
+        // so missing glyphs resolve in ~5ms without scanning all system fonts.
+        let pat = format!(":charset={cp:x}");
+        if let Some((_, path, index)) = fc_match_query(&pat) {
+            if !self.loaded_faces.contains(&(path.clone(), index))
+                && let Ok(raw) = fs::read(&path)
+            {
+                let data = Arc::new(raw);
+                let has_cp = FontRef::from_index(&data, index as usize)
+                    .is_some_and(|fr| fr.charmap().map(cp) != 0);
+                if has_cp && let Some(fnt) = Self::fnt_from_bytes(data, index, self.primary_px_size)
+                {
+                    self.loaded_faces.insert((path, index));
+                    return Some(fnt);
+                }
+            }
+            // If `fc-match` already returned a loaded face or a face lacking `cp`,
+            // no installed font covers `cp` in Fontconfig's index.
+            return None;
+        }
+
+        // Fallback path when `fc-match` is unavailable: lazily populate `fontdb`.
+        self.ensure_fontdb();
         let is_emoji_or_sym = cp >= 0x1F000 || (0x2190..=0x2BFF).contains(&cp);
         let is_cjk = (0x2E80..=0x9FFF).contains(&cp)
             || (0xAC00..=0xD7AF).contains(&cp)
@@ -842,11 +1236,12 @@ impl Drw {
         };
 
         for idx in order {
-            let bucket: Vec<FontId> = match idx {
-                0 => self.fallback.common.clone(),
-                1 => self.fallback.emoji.clone(),
-                2 => self.fallback.cjk.clone(),
-                _ => self.fallback.other.clone(),
+            let bucket: Vec<FontId> = match (idx, self.fallback.as_ref()) {
+                (0, Some(fb)) => fb.common.clone(),
+                (1, Some(fb)) => fb.emoji.clone(),
+                (2, Some(fb)) => fb.cjk.clone(),
+                (_, Some(fb)) => fb.other.clone(),
+                (_, None) => Vec::new(),
             };
             if let Some(fnt) = self.probe_bucket_for_cp(&bucket, cp) {
                 return Some(fnt);
@@ -1063,26 +1458,9 @@ impl Drw {
             rem_w -= lpad;
         }
 
-        if render {
-            if self.ellipsis_width.is_none() {
-                let w0 = self.text_bytes_inner(None, 0, 0, 0, 0, 0, b"...", false, None, None);
-                self.ellipsis_width = Some(w0.max(0) as u32);
-            }
-            if self.invalid_width.is_none() {
-                let w0 = self.text_bytes_inner(
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    "\u{FFFD}".as_bytes(),
-                    false,
-                    None,
-                    None,
-                );
-                self.invalid_width = Some(w0.max(0) as u32);
-            }
+        if render && self.ellipsis_width.is_none() {
+            let w0 = self.text_bytes_inner(None, 0, 0, 0, 0, 0, b"...", false, None, None);
+            self.ellipsis_width = Some(w0.max(0) as u32);
         }
 
         let ellipsis_w = self.ellipsis_width.unwrap_or(0);

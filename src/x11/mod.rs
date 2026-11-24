@@ -353,6 +353,12 @@ pub trait X11Backend {
     fn display_height(&self) -> i32;
     fn sync(&mut self, discard: bool);
     fn intern_atom(&mut self, name: &str, only_if_exists: bool) -> Atom;
+    fn intern_atoms(&mut self, names: &[&str], only_if_exists: bool) -> Vec<Atom> {
+        names
+            .iter()
+            .map(|name| self.intern_atom(name, only_if_exists))
+            .collect()
+    }
     fn set_error_handler_mode(&mut self, mode: ErrorHandlerMode);
 
     // Windows
