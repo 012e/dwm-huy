@@ -3,13 +3,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use chrono::{Local, Timelike};
 
-use crate::bar::{self, BarConfig, interruptible_sleep};
+use crate::bar::{self, BarConfig, StopSignal};
 use crate::util;
 
 /// Configuration for the built-in Rust autostart sequence.
@@ -196,7 +195,7 @@ pub fn sleep_notifier_step<R: CommandRunner>(
 /// Handle managing background threads spawned by the built-in Rust autostart sequence.
 /// Dropping or calling [`AutostartHandle::stop`] cleanly signals all threads to terminate.
 pub struct AutostartHandle {
-    stop: Arc<AtomicBool>,
+    stop: Arc<StopSignal>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -204,7 +203,7 @@ impl AutostartHandle {
     /// Signal all background autostart threads (bar, delayed launcher, sleep notifier) to stop
     /// and join them.
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.stop();
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
@@ -225,7 +224,7 @@ pub fn launch_builtin_autostart(
     data_dir: Option<PathBuf>,
     display_name: Option<String>,
 ) -> AutostartHandle {
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(StopSignal::new());
     let mut threads = Vec::new();
     let mut runner = SystemCommandRunner;
 
@@ -242,7 +241,7 @@ pub fn launch_builtin_autostart(
     for (first, second) in cfg.chained_cmds.clone() {
         let stop_flag = Arc::clone(&stop);
         threads.push(thread::spawn(move || {
-            if !stop_flag.load(Ordering::Relaxed) {
+            if !stop_flag.is_stopped() {
                 let mut r = SystemCommandRunner;
                 run_chained_command(&mut r, &first, &second);
             }
@@ -255,7 +254,7 @@ pub fn launch_builtin_autostart(
         let stop_flag = Arc::clone(&stop);
         let dpy_name = display_name;
         threads.push(thread::spawn(move || {
-            bar::run_bar_loop(dpy_name, bar_cfg, stop_flag);
+            bar::run_bar_loop_with_signal(dpy_name, bar_cfg, stop_flag);
         }));
     }
 
@@ -265,8 +264,7 @@ pub fn launch_builtin_autostart(
         let delay = cfg.delayed_wait;
         let stop_flag = Arc::clone(&stop);
         threads.push(thread::spawn(move || {
-            interruptible_sleep(delay, &stop_flag);
-            if !stop_flag.load(Ordering::Relaxed) {
+            if !stop_flag.wait_timeout(delay) {
                 let mut r = SystemCommandRunner;
                 for cmd in &delayed_cmds {
                     r.spawn_detached(cmd);
@@ -281,7 +279,7 @@ pub fn launch_builtin_autostart(
         threads.push(thread::spawn(move || {
             let mut r = SystemCommandRunner;
             let mut in_sleep_alert = false;
-            while !stop_flag.load(Ordering::Relaxed) {
+            while !stop_flag.is_stopped() {
                 let hour = Local::now().hour();
                 if in_sleep_alert || is_sleep_time(hour, threshold) {
                     in_sleep_alert = true;
@@ -291,9 +289,11 @@ pub fn launch_builtin_autostart(
                         "It's time to sleep".to_string(),
                     ]);
                     r.spawn_detached(&["sound".to_string()]);
-                    interruptible_sleep(Duration::from_secs(1), &stop_flag);
-                } else {
-                    interruptible_sleep(Duration::from_secs(20), &stop_flag);
+                    if stop_flag.wait_timeout(Duration::from_secs(1)) {
+                        break;
+                    }
+                } else if stop_flag.wait_timeout(Duration::from_secs(20)) {
+                    break;
                 }
             }
         }));

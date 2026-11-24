@@ -15,10 +15,12 @@ use dwm::autostart::{
     sleep_notifier_step,
 };
 use dwm::bar::{
-    BarCollector, BarConfig, BarDataSource, CpuSample, average_battery_capacity,
-    compute_cpu_percent, format_bar_status, format_battery, format_cpu_percent, format_ram_mb,
-    format_volume, has_queue_files, interruptible_sleep, parse_cpu_temp_millic,
-    parse_meminfo_used_mb, parse_proc_stat, read_battery_sysfs, should_warn_low_battery,
+    BarCollector, BarConfig, BarDataSource, CpuSample, StopSignal, SystemBarDataSource,
+    average_battery_capacity, compute_cpu_percent, format_bar_status, format_battery,
+    format_cpu_percent, format_ram_mb, format_volume, has_queue_files, interruptible_sleep,
+    pa_cvolume_avg_to_percent, parse_cpu_temp_millic, parse_meminfo_used_mb,
+    parse_pa_server_info_reply, parse_pa_sink_info_reply, parse_pamixer_human, parse_proc_stat,
+    read_battery_sysfs, should_warn_low_battery, write_cpu_percent,
 };
 
 // =========================================================================
@@ -267,6 +269,217 @@ fn interruptible_sleep_stops_early_when_flag_set() {
     let t0 = std::time::Instant::now();
     interruptible_sleep(Duration::from_secs(10), &stop);
     assert!(t0.elapsed() < Duration::from_millis(100));
+}
+
+#[test]
+fn stop_signal_wakes_waiter_immediately() {
+    let sig = Arc::new(StopSignal::new());
+    let sig_clone = Arc::clone(&sig);
+    let handle = std::thread::spawn(move || {
+        let t0 = std::time::Instant::now();
+        let stopped = sig_clone.wait_timeout(Duration::from_secs(30));
+        (stopped, t0.elapsed())
+    });
+    std::thread::sleep(Duration::from_millis(20));
+    sig.stop();
+    let (stopped, elapsed) = handle.join().unwrap();
+    assert!(stopped);
+    assert!(elapsed < Duration::from_millis(250));
+}
+
+#[test]
+fn pulseaudio_wire_parsers_and_pamixer_human() {
+    // pamixer --get-volume-human parsing
+    assert_eq!(parse_pamixer_human("muted\n"), Some((true, "")));
+    assert_eq!(parse_pamixer_human("50%\n"), Some((false, "50")));
+    assert_eq!(parse_pamixer_human(" 125% "), Some((false, "125")));
+    assert_eq!(parse_pamixer_human("0%"), Some((false, "0")));
+    assert_eq!(parse_pamixer_human(""), None);
+
+    // cvolume average -> percent rounding
+    assert_eq!(pa_cvolume_avg_to_percent(0, 2), 0);
+    assert_eq!(pa_cvolume_avg_to_percent(65536, 2), 50); // 32768 avg -> 50%
+    assert_eq!(pa_cvolume_avg_to_percent(131072, 2), 100); // 65536 avg -> 100%
+    assert_eq!(pa_cvolume_avg_to_percent(196608, 2), 150);
+    assert_eq!(pa_cvolume_avg_to_percent(65536, 0), 0);
+
+    // Build synthetic GET_SINK_INFO reply body
+    let mut body = Vec::new();
+    body.push(b'L');
+    body.extend_from_slice(&56u32.to_be_bytes()); // index
+    body.push(b't');
+    body.extend_from_slice(b"default_sink\0"); // name
+    body.push(b't');
+    body.extend_from_slice(b"Headset\0"); // description
+    body.push(b'a');
+    body.extend_from_slice(&[3, 2, 0, 0, 0xbb, 0x80]); // sample_spec (6 bytes)
+    body.push(b'm');
+    body.extend_from_slice(&[2, 1, 2]); // channel_map (2 channels)
+    body.push(b'L');
+    body.extend_from_slice(&0u32.to_be_bytes()); // owner_module
+    body.push(b'v');
+    body.push(2); // 2 channels
+    body.extend_from_slice(&32768u32.to_be_bytes());
+    body.extend_from_slice(&32768u32.to_be_bytes());
+    body.push(b'0'); // unmuted
+    assert_eq!(parse_pa_sink_info_reply(&body), Some((false, 50)));
+
+    // Muted variant
+    *body.last_mut().unwrap() = b'1';
+    assert_eq!(parse_pa_sink_info_reply(&body), Some((true, 50)));
+
+    // Truncated body fails cleanly
+    assert_eq!(parse_pa_sink_info_reply(&body[..10]), None);
+
+    // Build synthetic GET_SERVER_INFO reply body
+    let mut srv = Vec::new();
+    for s in [b"PulseAudio\0".as_slice(), b"15.0\0", b"user\0", b"host\0"] {
+        srv.push(b't');
+        srv.extend_from_slice(s);
+    }
+    srv.push(b'a');
+    srv.extend_from_slice(&[3, 2, 0, 0, 0xbb, 0x80]);
+    srv.push(b't');
+    srv.extend_from_slice(b"alsa_output.test\0");
+    assert_eq!(
+        parse_pa_server_info_reply(&srv),
+        Some("alsa_output.test".to_string())
+    );
+}
+
+#[test]
+fn cpu_percent_integer_formatting_and_buffer_reuse() {
+    assert_eq!(format_cpu_percent(0.0), "0.0%");
+    assert_eq!(format_cpu_percent(12.34), "12.3%");
+    assert_eq!(format_cpu_percent(12.36), "12.4%");
+    assert_eq!(format_cpu_percent(99.96), "100.0%");
+    assert_eq!(format_cpu_percent(100.0), "100.0%");
+    assert_eq!(format_cpu_percent(-5.0), "0.0%");
+    assert_eq!(format_cpu_percent(150.0), "100.0%");
+
+    let mut out = String::with_capacity(64);
+    write_cpu_percent(&mut out, 7.5);
+    assert_eq!(out, "7.5%");
+
+    // SystemBarDataSource reads procfs & formats date consistently
+    let mut sys = SystemBarDataSource::new();
+    assert!(sys.read_cpu_sample().is_some());
+    assert!(sys.read_ram_used_mb().is_some());
+    let date = sys.read_date();
+    assert_eq!(date.len(), 18, "unexpected date format: {date:?}");
+}
+
+struct CountingBarSource {
+    cpu_reads: usize,
+    ram_reads: usize,
+    vol_reads: usize,
+    bat_reads: usize,
+    date_reads: usize,
+    cpu_samples: VecDeque<CpuSample>,
+    ram_mb: u64,
+    volume: String,
+    battery: (u8, bool),
+}
+
+impl BarDataSource for CountingBarSource {
+    fn read_cpu_sample(&mut self) -> Option<CpuSample> {
+        self.cpu_reads += 1;
+        self.cpu_samples.pop_front()
+    }
+
+    fn sleep(&mut self, _dur: Duration) {}
+
+    fn read_ram_used_mb(&mut self) -> Option<u64> {
+        self.ram_reads += 1;
+        Some(self.ram_mb)
+    }
+
+    fn read_volume(&mut self) -> String {
+        self.vol_reads += 1;
+        self.volume.clone()
+    }
+
+    fn read_date(&mut self) -> String {
+        self.date_reads += 1;
+        format!("Wed 25/11 01:00:{:02}", self.date_reads)
+    }
+
+    fn read_battery(&mut self, _cfg: &BarConfig) -> Option<(u8, bool)> {
+        self.bat_reads += 1;
+        Some(self.battery)
+    }
+
+    fn notify_low_battery(&mut self, _capacity: u8) {}
+}
+
+#[test]
+fn scheduled_ticks_refresh_only_time_every_second_and_stats_every_interval() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = BarConfig {
+        interval: Duration::from_secs(5),
+        time_interval: Duration::from_secs(1),
+        queue_dir: tmp.path().to_path_buf(),
+        initial_cpu_sample_delay: Duration::ZERO,
+        ..Default::default()
+    };
+    let source = CountingBarSource {
+        cpu_reads: 0,
+        ram_reads: 0,
+        vol_reads: 0,
+        bat_reads: 0,
+        date_reads: 0,
+        cpu_samples: VecDeque::from([
+            CpuSample { total: 1000, idle: 900 },
+            CpuSample { total: 1100, idle: 950 }, // 50.0% at t=0
+            CpuSample { total: 1300, idle: 1130 }, // 10.0% at t=5s
+        ]),
+        ram_mb: 4000,
+        volume: "50".to_string(),
+        battery: (90, true),
+    };
+
+    let mut collector = BarCollector::new(cfg, source);
+    let t0 = std::time::Instant::now();
+
+    // t = 0s: full stats + time
+    assert_eq!(
+        collector.collect_scheduled(t0).as_deref(),
+        Some("| 50.0% 4000MB | 50 | Wed 25/11 01:00:01 | C90 |")
+    );
+    assert_eq!(collector.source().cpu_reads, 2);
+    assert_eq!(collector.source().ram_reads, 1);
+    assert_eq!(collector.source().vol_reads, 1);
+    assert_eq!(collector.source().bat_reads, 1);
+    assert_eq!(collector.source().date_reads, 1);
+
+    // t = 1s, 2s, 3s, 4s: ONLY time refreshes; zero stat probes!
+    for sec in 1..=4 {
+        let bar = collector
+            .collect_scheduled(t0 + Duration::from_secs(sec))
+            .unwrap();
+        assert_eq!(
+            bar,
+            format!("| 50.0% 4000MB | 50 | Wed 25/11 01:00:{:02} | C90 |", sec + 1)
+        );
+    }
+    assert_eq!(collector.source().cpu_reads, 2);
+    assert_eq!(collector.source().ram_reads, 1);
+    assert_eq!(collector.source().vol_reads, 1);
+    assert_eq!(collector.source().bat_reads, 1);
+    assert_eq!(collector.source().date_reads, 5);
+
+    // t = 5s: full stats refresh again + time
+    assert_eq!(
+        collector
+            .collect_scheduled(t0 + Duration::from_secs(5))
+            .as_deref(),
+        Some("| 10.0% 4000MB | 50 | Wed 25/11 01:00:06 | C90 |")
+    );
+    assert_eq!(collector.source().cpu_reads, 3);
+    assert_eq!(collector.source().ram_reads, 2);
+    assert_eq!(collector.source().vol_reads, 2);
+    assert_eq!(collector.source().bat_reads, 2);
+    assert_eq!(collector.source().date_reads, 6);
 }
 
 // =========================================================================

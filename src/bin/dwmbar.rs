@@ -4,10 +4,12 @@
 
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use dwm::bar::{BarCollector, BarConfig, RootNameWriter, SystemBarDataSource, run_bar_loop};
+use dwm::bar::{
+    BarCollector, BarConfig, RootNameWriter, StopSignal, SystemBarDataSource,
+    run_bar_loop_with_signal,
+};
 
 fn main() -> ExitCode {
     let mut once = false;
@@ -38,7 +40,7 @@ fn main() -> ExitCode {
     }
 
     if once {
-        let mut collector = BarCollector::new(cfg, SystemBarDataSource);
+        let mut collector = BarCollector::new(cfg, SystemBarDataSource::new());
         let status = collector.collect();
         if to_stdout {
             println!("{status}");
@@ -52,7 +54,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let stop = Arc::new(AtomicBool::new(false));
-    run_bar_loop(None, cfg, stop);
+    let stop = Arc::new(StopSignal::new());
+    run_bar_loop_with_signal(None, cfg, stop);
     ExitCode::SUCCESS
 }
