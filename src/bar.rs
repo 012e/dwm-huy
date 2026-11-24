@@ -1,17 +1,18 @@
 //! Native Rust status bar collector & X11 root-name updater (port of `autostart/dwmbar`).
 
-use std::ffi::CString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use chrono::Local;
-use x11::xlib;
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, PropMode};
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 /// Raw aggregate CPU jiffies snapshot from `/proc/stat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -376,61 +377,33 @@ impl<D: BarDataSource> BarCollector<D> {
     }
 }
 
-/// Lightweight Xlib connection dedicated to setting `XA_WM_NAME` on the X11 root window.
+/// Lightweight pure-Rust X11 connection dedicated to setting `XA_WM_NAME` on the X11 root window.
 pub struct RootNameWriter {
-    dpy: *mut xlib::Display,
-    root: xlib::Window,
+    conn: RustConnection,
+    root: u32,
 }
 
 impl RootNameWriter {
     /// Open an X11 display connection for setting the root window name.
     pub fn connect(display_name: Option<&str>) -> Option<Self> {
-        let cname = display_name.and_then(|s| {
-            if s.is_empty() {
-                None
-            } else {
-                CString::new(s).ok()
-            }
-        });
-        // SAFETY: Standard Xlib open/root query; closed in Drop.
-        unsafe {
-            let dpy = xlib::XOpenDisplay(cname.as_ref().map_or(ptr::null(), |c| c.as_ptr()));
-            if dpy.is_null() {
-                return None;
-            }
-            let fd = xlib::XConnectionNumber(dpy);
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-            }
-            let screen = xlib::XDefaultScreen(dpy);
-            let root = xlib::XRootWindow(dpy, screen);
-            Some(Self { dpy, root })
-        }
+        let dpy_arg = display_name.filter(|s| !s.is_empty());
+        let (conn, screen_num) = RustConnection::connect(dpy_arg).ok()?;
+        let root = conn.setup().roots[screen_num].root;
+        Some(Self { conn, root })
     }
 
     /// Update the X11 root window `WM_NAME` property (`xsetroot -name`).
     pub fn set_name(&self, text: &str) {
         let sanitized = text.replace('\0', "");
-        let Ok(cname) = CString::new(sanitized) else {
-            return;
-        };
-        // SAFETY: `self.dpy` is valid and open.
-        unsafe {
-            xlib::XStoreName(self.dpy, self.root, cname.as_ptr());
-            xlib::XSync(self.dpy, xlib::False);
-        }
-    }
-}
-
-impl Drop for RootNameWriter {
-    fn drop(&mut self) {
-        if !self.dpy.is_null() {
-            // SAFETY: `self.dpy` was opened in `connect`.
-            unsafe {
-                xlib::XCloseDisplay(self.dpy);
-            }
-        }
+        let _ = self.conn.change_property8(
+            PropMode::REPLACE,
+            self.root,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            sanitized.as_bytes(),
+        );
+        // Round-trip sync so short-lived invocations (e.g. `dwmbar --once`) commit before exit.
+        let _ = self.conn.get_input_focus().ok().and_then(|c| c.reply().ok());
     }
 }
 

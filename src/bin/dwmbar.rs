@@ -1,5 +1,7 @@
 //! Standalone `dwmbar` status bar binary (Rust port of `autostart/dwmbar`).
 
+#![forbid(unsafe_code)]
+
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;

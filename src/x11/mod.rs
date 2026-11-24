@@ -1,8 +1,8 @@
-//! X11 backend abstraction, constants, event types, Xlib/Xft implementation, and mock backend.
+//! X11 backend abstraction, constants, event types, pure-Rust `x11rb` implementation, and mock backend.
 
 pub mod drw;
 pub mod mock;
-pub mod xlib_backend;
+pub mod x11rb_backend;
 
 use thiserror::Error;
 

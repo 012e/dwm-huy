@@ -1,9 +1,11 @@
-//! Low-level utilities: UTF-8 decoding, safe numeric conversions, and POSIX helpers.
+//! Low-level utilities: UTF-8 decoding, safe numeric conversions, and process helpers.
 
-use std::ffi::CString;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::io::RawFd;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
 
 /// Version string reported by `dwm -v` and default status bar fallback.
 pub const VERSION: &str = "6.8";
@@ -126,126 +128,83 @@ pub fn is_executable(path: &Path) -> bool {
     if !meta.is_file() {
         return false;
     }
-    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: `cpath` is a valid NUL-terminated path string.
-    unsafe { libc::access(cpath.as_ptr(), libc::X_OK) == 0 }
+    rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
 }
 
-/// Initialize C `LC_CTYPE` locale from environment variables.
+/// Locale check: pure-Rust UTF-8 handling does not depend on C `setlocale`.
 pub fn set_locale_ctype() -> bool {
-    // SAFETY: Passing empty C string selects the environment locale.
-    unsafe { !libc::setlocale(libc::LC_CTYPE, c"".as_ptr()).is_null() }
+    true
 }
 
-/// Install `SIGCHLD = SIG_IGN` with `SA_NOCLDSTOP | SA_NOCLDWAIT | SA_RESTART` and reap zombies.
-pub fn setup_sigchld() {
-    // SAFETY: Standard POSIX sigaction / waitpid setup.
-    unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        libc::sigemptyset(&mut sa.sa_mask);
-        sa.sa_flags = libc::SA_NOCLDSTOP | libc::SA_NOCLDWAIT | libc::SA_RESTART;
-        sa.sa_sigaction = libc::SIG_IGN;
-        libc::sigaction(libc::SIGCHLD, &sa, std::ptr::null_mut());
-        while libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) > 0 {}
-    }
+/// Process signal setup: detached children are reaped safely via [`ChildReaper`] without
+/// altering process-global `SIGCHLD`, so synchronous child waits remain thread-safe.
+pub fn setup_sigchld() {}
+
+struct ChildReaper {
+    children: Mutex<Vec<Child>>,
+    wake: Condvar,
 }
 
-/// Spawn a detached background child process, closing the X11 socket FD and restoring `SIGCHLD`.
-pub fn spawn_detached(x11_fd: Option<RawFd>, argv: &[String]) {
-    if argv.is_empty() {
-        return;
-    }
-    let Ok(c_args): Result<Vec<CString>, _> = argv.iter().map(|s| CString::new(s.as_str())).collect()
-    else {
+fn child_reaper() -> &'static Arc<ChildReaper> {
+    static REAPER: OnceLock<Arc<ChildReaper>> = OnceLock::new();
+    REAPER.get_or_init(|| {
+        let reaper = Arc::new(ChildReaper {
+            children: Mutex::new(Vec::new()),
+            wake: Condvar::new(),
+        });
+        let bg = Arc::clone(&reaper);
+        let _ = thread::Builder::new()
+            .name("dwm-reaper".to_string())
+            .spawn(move || {
+                let mut guard = bg.children.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    while guard.is_empty() {
+                        guard = bg.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                    guard.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+                    if !guard.is_empty() {
+                        let (g, _) = bg
+                            .wake
+                            .wait_timeout(guard, Duration::from_millis(250))
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = g;
+                    }
+                }
+            });
+        reaper
+    })
+}
+
+/// Spawn a detached background child process in its own process group and reap it automatically
+/// upon exit without leaking zombie processes.
+pub fn spawn_detached(argv: &[String]) {
+    let Some((prog, args)) = argv.split_first() else {
         return;
     };
-    let mut ptrs: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
-    ptrs.push(std::ptr::null());
-
-    // SAFETY: After fork, the child only invokes async-signal-safe POSIX calls and `_exit`.
-    unsafe {
-        let pid = libc::fork();
-        if pid == 0 {
-            if let Some(fd) = x11_fd {
-                libc::close(fd);
-            }
-            libc::setsid();
-            let mut sa: libc::sigaction = std::mem::zeroed();
-            libc::sigemptyset(&mut sa.sa_mask);
-            sa.sa_flags = 0;
-            sa.sa_sigaction = libc::SIG_DFL;
-            libc::sigaction(libc::SIGCHLD, &sa, std::ptr::null_mut());
-            libc::execvp(ptrs[0], ptrs.as_ptr());
-            let err = *libc::__errno_location();
-            libc::fprintf(
-                stderr_stream(),
-                c"dwm: execvp '%s' failed: %s\n".as_ptr(),
-                ptrs[0],
-                libc::strerror(err),
-            );
-            libc::_exit(1);
+    match Command::new(prog).args(args).process_group(0).spawn() {
+        Ok(child) => {
+            let reaper = child_reaper();
+            let mut guard = reaper.children.lock().unwrap_or_else(|e| e.into_inner());
+            guard.push(child);
+            reaper.wake.notify_one();
+        }
+        Err(err) => {
+            eprintln!("dwm: execvp '{prog}' failed: {err}");
         }
     }
 }
 
-/// Spawn a child process and block until it exits, temporarily restoring `SIGCHLD = SIG_DFL`
-/// so `waitpid` receives the exit status reliably.
-pub fn spawn_wait(x11_fd: Option<RawFd>, argv: &[String]) -> i32 {
-    if argv.is_empty() {
+/// Spawn a child process and block until it exits, returning its raw POSIX wait status
+/// (`0` on normal exit with code `0`, or `-1` if spawning failed).
+pub fn spawn_wait(argv: &[String]) -> i32 {
+    let Some((prog, args)) = argv.split_first() else {
         return 0;
-    }
-    let Ok(c_args): Result<Vec<CString>, _> = argv.iter().map(|s| CString::new(s.as_str())).collect()
-    else {
-        return -1;
     };
-    let mut ptrs: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
-    ptrs.push(std::ptr::null());
-
-    // SAFETY: Standard POSIX fork/execvp/waitpid with SIGCHLD save/restore.
-    unsafe {
-        let mut old_sa: libc::sigaction = std::mem::zeroed();
-        let mut dfl_sa: libc::sigaction = std::mem::zeroed();
-        libc::sigemptyset(&mut dfl_sa.sa_mask);
-        dfl_sa.sa_flags = 0;
-        dfl_sa.sa_sigaction = libc::SIG_DFL;
-        libc::sigaction(libc::SIGCHLD, &dfl_sa, &mut old_sa);
-
-        let pid = libc::fork();
-        if pid == 0 {
-            if let Some(fd) = x11_fd {
-                libc::close(fd);
-            }
-            libc::execvp(ptrs[0], ptrs.as_ptr());
-            let err = *libc::__errno_location();
-            libc::fprintf(
-                stderr_stream(),
-                c"dwm: execvp '%s' failed: %s\n".as_ptr(),
-                ptrs[0],
-                libc::strerror(err),
-            );
-            libc::_exit(127);
+    match Command::new(prog).args(args).status() {
+        Ok(status) => status.into_raw(),
+        Err(err) => {
+            eprintln!("dwm: execvp '{prog}' failed: {err}");
+            -1
         }
-
-        let mut status: libc::c_int = -1;
-        if pid > 0 {
-            while libc::waitpid(pid, &mut status, 0) < 0 && *libc::__errno_location() == libc::EINTR
-            {
-            }
-        }
-        libc::sigaction(libc::SIGCHLD, &old_sa, std::ptr::null_mut());
-        while libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) > 0 {}
-
-        if pid > 0 { status } else { -1 }
     }
-}
-
-unsafe extern "C" {
-    static stderr: *mut libc::FILE;
-}
-
-#[inline]
-unsafe fn stderr_stream() -> *mut libc::FILE {
-    unsafe { stderr }
 }

@@ -1,87 +1,426 @@
-//! Xlib + Xft + Fontconfig drawing engine (`drw.c` / `Dwm/Drw.lean` port).
+//! Pure-Rust X11 (`x11rb`) + `fontdb` + `swash` drawing engine (`drw.c` / `Dwm/Drw.lean` port).
 
-use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
-use std::ptr;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::sync::Arc;
 
-use x11::xft::{self, FcChar32, FcPattern, FcResult, XftColor, XftDraw, XftFont};
-use x11::xlib::{self, Display, Drawable, GC, Window, XPoint};
-use x11::xrender::XGlyphInfo;
+use fontdb::{Database, Family, ID as FontId, Query, Source as FontSource, Style, Weight};
+use swash::scale::image::{Content, Image as GlyphImage};
+use swash::scale::{Render, ScaleContext, Source as SwashSource, StrikeWith};
+use swash::FontRef;
+use x11rb::connection::{Connection, RequestConnection};
+use x11rb::protocol::xproto::{
+    CapStyle, ChangeGCAux, ConnectionExt, CoordMode, CreateGCAux, ImageFormat, ImageOrder,
+    JoinStyle, LineStyle, Point, PolyShape, Rectangle, VisualClass,
+};
+use x11rb::rust_connection::RustConnection;
 
 use crate::pure::scale_polygon;
 use crate::util::utf8_decode;
-use crate::x11::{Pixel, X11Error};
+use crate::x11::{Pixel, Window, X11Error};
 
-/// Minimal Fontconfig FFI bindings (linked via `build.rs` / `pkg-config fontconfig`).
-mod fc {
-    use super::*;
-
-    pub type FcBool = c_int;
-    pub type FcChar8 = u8;
-
-    #[repr(C)]
-    pub struct FcCharSet {
-        _private: [u8; 0],
-    }
-
-    #[repr(C)]
-    pub struct FcConfig {
-        _private: [u8; 0],
-    }
-
-    pub const FC_MATCH_PATTERN: c_int = 0;
-    pub const FC_TRUE: FcBool = 1;
-    pub const FC_CHARSET: &CStr = c"charset";
-    pub const FC_SCALABLE: &CStr = c"scalable";
-
-    unsafe extern "C" {
-        pub fn FcNameParse(name: *const FcChar8) -> *mut FcPattern;
-        pub fn FcPatternDestroy(p: *mut FcPattern);
-        pub fn FcPatternDuplicate(p: *const FcPattern) -> *mut FcPattern;
-        pub fn FcCharSetCreate() -> *mut FcCharSet;
-        pub fn FcCharSetDestroy(fcs: *mut FcCharSet);
-        pub fn FcCharSetAddChar(fcs: *mut FcCharSet, ucs4: FcChar32) -> FcBool;
-        pub fn FcPatternAddCharSet(
-            p: *mut FcPattern,
-            object: *const c_char,
-            c: *const FcCharSet,
-        ) -> FcBool;
-        pub fn FcPatternAddBool(p: *mut FcPattern, object: *const c_char, b: FcBool) -> FcBool;
-        pub fn FcConfigSubstitute(
-            config: *mut FcConfig,
-            p: *mut FcPattern,
-            kind: c_int,
-        ) -> FcBool;
-        pub fn FcDefaultSubstitute(pattern: *mut FcPattern);
-    }
+/// Resolved RGB color and X11 pixel value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RgbColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub pixel: Pixel,
 }
 
-/// Loaded Xft font with optional base Fontconfig pattern for dynamic glyph fallback.
-pub struct Fnt {
-    xfont: *mut XftFont,
-    pattern: *mut FcPattern,
-    pub h: i32,
-    pub ascent: i32,
-}
-
-/// Allocated Xft color triplet (foreground, background, border).
+/// Allocated color triplet (foreground, background, border).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColorScheme {
-    pub fg: XftColor,
-    pub bg: XftColor,
-    pub border: XftColor,
+    pub fg: RgbColor,
+    pub bg: RgbColor,
+    pub border: RgbColor,
     pub fg_pixel: Pixel,
     pub bg_pixel: Pixel,
     pub border_pixel: Pixel,
 }
 
-/// Off-screen pixmap & Xft text/shape drawing context.
+/// Loaded TrueType/OpenType font face backed by owned bytes with per-codepoint metric
+/// and rasterized glyph caches.
+pub struct Fnt {
+    data: Arc<Vec<u8>>,
+    index: u32,
+    px_size: f32,
+    pub h: i32,
+    pub ascent: i32,
+    /// Cache: Unicode codepoint -> `(glyph_id, advance_width)`. `glyph_id == 0` means missing.
+    charmap_cache: HashMap<u32, (u16, f32)>,
+    /// Cache: `glyph_id` -> rasterized glyph bitmap/alpha mask.
+    glyph_cache: HashMap<u16, Option<GlyphImage>>,
+}
+
+impl Fnt {
+    fn font_ref(&self) -> Option<FontRef<'_>> {
+        FontRef::from_index(&self.data, self.index as usize)
+    }
+
+    fn lookup_cp(&mut self, cp: u32) -> (u16, f32) {
+        if let Some(&entry) = self.charmap_cache.get(&cp) {
+            return entry;
+        }
+        let entry = self.font_ref().map_or((0, 0.0), |fr| {
+            let gid = fr.charmap().map(cp);
+            let adv = fr.glyph_metrics(&[]).scale(self.px_size).advance_width(gid);
+            (gid, adv)
+        });
+        self.charmap_cache.insert(cp, entry);
+        entry
+    }
+
+    fn render_glyph(&mut self, scale_ctx: &mut ScaleContext, gid: u16) -> Option<&GlyphImage> {
+        if !self.glyph_cache.contains_key(&gid) {
+            let rendered = self.font_ref().and_then(|fr| {
+                let mut scaler = scale_ctx
+                    .builder(fr)
+                    .size(self.px_size)
+                    .hint(true)
+                    .build();
+                let renderer = Render::new(&[
+                    SwashSource::ColorOutline(0),
+                    SwashSource::ColorBitmap(StrikeWith::BestFit),
+                    SwashSource::Outline,
+                ]);
+                renderer.render(&mut scaler, gid)
+            });
+            self.glyph_cache.insert(gid, rendered);
+        }
+        self.glyph_cache.get(&gid).and_then(Option::as_ref)
+    }
+}
+
+/// Visual pixel encoding metadata queried from the X11 screen setup.
+#[derive(Debug, Clone, Copy)]
+struct VisualFormat {
+    depth: u8,
+    bits_per_pixel: u8,
+    byte_order: ImageOrder,
+    is_true_color: bool,
+    red_mask: u32,
+    green_mask: u32,
+    blue_mask: u32,
+}
+
+impl VisualFormat {
+    fn from_connection(conn: &RustConnection, screen_num: usize) -> Self {
+        let setup = conn.setup();
+        let screen = &setup.roots[screen_num];
+        let depth = screen.root_depth;
+        let bits_per_pixel = setup
+            .pixmap_formats
+            .iter()
+            .find(|f| f.depth == depth)
+            .map_or(32, |f| f.bits_per_pixel);
+
+        let mut is_true_color = false;
+        let mut red_mask = 0x00FF_0000;
+        let mut green_mask = 0x0000_FF00;
+        let mut blue_mask = 0x0000_00FF;
+
+        'outer: for d in &screen.allowed_depths {
+            if d.depth == depth {
+                for v in &d.visuals {
+                    if v.visual_id == screen.root_visual {
+                        is_true_color = matches!(
+                            v.class,
+                            VisualClass::TRUE_COLOR | VisualClass::DIRECT_COLOR
+                        );
+                        red_mask = v.red_mask;
+                        green_mask = v.green_mask;
+                        blue_mask = v.blue_mask;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+
+        Self {
+            depth,
+            bits_per_pixel,
+            byte_order: setup.image_byte_order,
+            is_true_color,
+            red_mask,
+            green_mask,
+            blue_mask,
+        }
+    }
+
+    #[inline]
+    fn scale_channel(val: u8, mask: u32) -> u32 {
+        if mask == 0 {
+            return 0;
+        }
+        let shift = mask.trailing_zeros();
+        let max_v = mask >> shift;
+        let scaled = ((u32::from(val) * max_v + 127) / 255) & max_v;
+        scaled << shift
+    }
+
+    #[inline]
+    fn encode_rgb(&self, r: u8, g: u8, b: u8) -> u32 {
+        let mut px = Self::scale_channel(r, self.red_mask)
+            | Self::scale_channel(g, self.green_mask)
+            | Self::scale_channel(b, self.blue_mask);
+        // Match dwm `drw.c`: ensure opaque alpha channel for 32-bit/composited visuals.
+        let rgb_masks = self.red_mask | self.green_mask | self.blue_mask;
+        if (rgb_masks & 0xFF00_0000) == 0 && self.bits_per_pixel >= 24 {
+            px |= 0xFF00_0000;
+        }
+        px
+    }
+
+    #[inline]
+    fn bytes_per_pixel(&self) -> usize {
+        (usize::from(self.bits_per_pixel) / 8).max(1)
+    }
+
+    #[inline]
+    fn write_pixel(&self, dst: &mut [u8], pixel: u32) {
+        match (self.bytes_per_pixel(), self.byte_order) {
+            (4, ImageOrder::LSB_FIRST) => dst[..4].copy_from_slice(&pixel.to_le_bytes()),
+            (4, _) => dst[..4].copy_from_slice(&pixel.to_be_bytes()),
+            (3, ImageOrder::LSB_FIRST) => {
+                let b = pixel.to_le_bytes();
+                dst[..3].copy_from_slice(&b[..3]);
+            }
+            (3, _) => {
+                let b = pixel.to_be_bytes();
+                dst[..3].copy_from_slice(&b[1..4]);
+            }
+            (2, ImageOrder::LSB_FIRST) => dst[..2].copy_from_slice(&(pixel as u16).to_le_bytes()),
+            (2, _) => dst[..2].copy_from_slice(&(pixel as u16).to_be_bytes()),
+            (1, _) => dst[0] = pixel as u8,
+            _ => dst[..4].copy_from_slice(&pixel.to_le_bytes()),
+        }
+    }
+}
+
+/// Software RGB canvas for antialiased glyph blending before a single `put_image` upload.
+struct TextCanvas {
+    origin_x: i32,
+    origin_y: i32,
+    width: usize,
+    height: usize,
+    pixels: Vec<[u8; 3]>,
+    dirty_min_x: usize,
+    dirty_max_x: usize,
+}
+
+impl TextCanvas {
+    fn new(origin_x: i32, origin_y: i32, width: usize, height: usize, bg: RgbColor) -> Self {
+        Self {
+            origin_x,
+            origin_y,
+            width,
+            height,
+            pixels: vec![[bg.r, bg.g, bg.b]; width.saturating_mul(height)],
+            dirty_min_x: width,
+            dirty_max_x: 0,
+        }
+    }
+
+    #[inline]
+    fn blend_pixel(&mut self, px: i32, py: i32, r: u8, g: u8, b: u8, alpha: u8) {
+        if alpha == 0 {
+            return;
+        }
+        let lx = px - self.origin_x;
+        let ly = py - self.origin_y;
+        if lx < 0 || ly < 0 {
+            return;
+        }
+        let (lx, ly) = (lx as usize, ly as usize);
+        if lx >= self.width || ly >= self.height {
+            return;
+        }
+        if lx < self.dirty_min_x {
+            self.dirty_min_x = lx;
+        }
+        if lx + 1 > self.dirty_max_x {
+            self.dirty_max_x = lx + 1;
+        }
+        let idx = ly * self.width + lx;
+        let dst = &mut self.pixels[idx];
+        if alpha == 255 {
+            *dst = [r, g, b];
+        } else {
+            let a = u16::from(alpha);
+            let inv = 255 - a;
+            dst[0] = ((u16::from(r) * a + u16::from(dst[0]) * inv + 127) / 255) as u8;
+            dst[1] = ((u16::from(g) * a + u16::from(dst[1]) * inv + 127) / 255) as u8;
+            dst[2] = ((u16::from(b) * a + u16::from(dst[2]) * inv + 127) / 255) as u8;
+        }
+    }
+}
+
+/// Parsed Xft/Fontconfig-style font specification (e.g. `"Iosevka Nerd Font:size=13.5:bold"`).
+struct ParsedFontSpec<'a> {
+    family: &'a str,
+    px_size: f32,
+    weight: Weight,
+    style: Style,
+}
+
+fn parse_font_spec(spec: &str) -> ParsedFontSpec<'_> {
+    let mut parts = spec.split(':');
+    let family = parts.next().unwrap_or("").trim();
+    let mut px_size = 12.0 * 96.0 / 72.0;
+    let mut weight = Weight::NORMAL;
+    let mut style = Style::Normal;
+
+    for attr in parts {
+        let attr = attr.trim();
+        if let Some((k, v)) = attr.split_once('=') {
+            let k = k.trim();
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("size") {
+                if let Ok(pt) = v.parse::<f32>()
+                    && pt.is_finite()
+                    && pt > 0.0
+                {
+                    px_size = pt * 96.0 / 72.0;
+                }
+            } else if k.eq_ignore_ascii_case("pixelsize") {
+                if let Ok(px) = v.parse::<f32>()
+                    && px.is_finite()
+                    && px > 0.0
+                {
+                    px_size = px;
+                }
+            } else if k.eq_ignore_ascii_case("weight") {
+                if v.eq_ignore_ascii_case("bold") {
+                    weight = Weight::BOLD;
+                } else if v.eq_ignore_ascii_case("medium") {
+                    weight = Weight::MEDIUM;
+                } else if v.eq_ignore_ascii_case("light") {
+                    weight = Weight::LIGHT;
+                }
+            } else if k.eq_ignore_ascii_case("slant") {
+                if v.eq_ignore_ascii_case("italic") {
+                    style = Style::Italic;
+                } else if v.eq_ignore_ascii_case("oblique") {
+                    style = Style::Oblique;
+                }
+            }
+        } else if attr.eq_ignore_ascii_case("bold") {
+            weight = Weight::BOLD;
+        } else if attr.eq_ignore_ascii_case("italic") {
+            style = Style::Italic;
+        } else if attr.eq_ignore_ascii_case("oblique") {
+            style = Style::Oblique;
+        }
+    }
+
+    ParsedFontSpec {
+        family,
+        px_size,
+        weight,
+        style,
+    }
+}
+
+fn parse_hex_color(s: &str) -> Option<(u8, u8, u8)> {
+    let hex = s.strip_prefix('#')?;
+    match hex.len() {
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some((r, g, b))
+        }
+        3 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
+            Some((r * 17, g * 17, b * 17))
+        }
+        _ => None,
+    }
+}
+
+/// Script-bucketed fallback face IDs for fast per-codepoint glyph fallback.
+struct FallbackBuckets {
+    common: Vec<FontId>,
+    emoji: Vec<FontId>,
+    cjk: Vec<FontId>,
+    other: Vec<FontId>,
+}
+
+impl FallbackBuckets {
+    fn from_db(db: &Database) -> Self {
+        let mut common = Vec::new();
+        let mut emoji = Vec::new();
+        let mut cjk = Vec::new();
+        let mut other_regular = Vec::new();
+        let mut other_styled = Vec::new();
+
+        for face in db.faces() {
+            let fam = face
+                .families
+                .first()
+                .map_or("", |(name, _)| name.as_str());
+            let is_regular = face.weight == Weight::NORMAL && face.style == Style::Normal;
+            if matches!(
+                fam,
+                "DejaVu Sans" | "DejaVu Sans Mono" | "Noto Sans" | "Liberation Sans" | "FreeSans"
+            ) && is_regular
+            {
+                common.push(face.id);
+            } else if fam.contains("Emoji") || fam.contains("Symbol") {
+                if is_regular {
+                    emoji.push(face.id);
+                } else {
+                    other_styled.push(face.id);
+                }
+            } else if fam.contains("CJK") {
+                if is_regular {
+                    cjk.push(face.id);
+                } else {
+                    other_styled.push(face.id);
+                }
+            } else if is_regular {
+                other_regular.push(face.id);
+            } else {
+                other_styled.push(face.id);
+            }
+        }
+        other_regular.extend(other_styled);
+        Self {
+            common,
+            emoji,
+            cjk,
+            other: other_regular,
+        }
+    }
+
+    fn first_any(&self) -> Option<FontId> {
+        self.common
+            .first()
+            .or_else(|| self.other.first())
+            .or_else(|| self.cjk.first())
+            .or_else(|| self.emoji.first())
+            .copied()
+    }
+}
+
+/// Off-screen pixmap & pure-Rust text/shape drawing context.
 pub struct Drw {
-    dpy: *mut Display,
-    screen: c_int,
-    root: Window,
+    conn: Arc<RustConnection>,
+    screen_num: usize,
+    root: u32,
     w: i32,
     h: i32,
-    drawable: Drawable,
-    gc: GC,
+    visual: VisualFormat,
+    drawable: u32,
+    gc: u32,
+    fontdb: Database,
+    loaded_face_ids: HashSet<FontId>,
+    fallback: FallbackBuckets,
+    primary_px_size: f32,
+    scale_ctx: ScaleContext,
     fonts: Vec<Fnt>,
     nomatches: [u32; 128],
     ellipsis_width: Option<u32>,
@@ -90,35 +429,51 @@ pub struct Drw {
 
 impl Drw {
     /// Create a new drawing surface of size `(w.max(1), h.max(1))`.
-    ///
-    /// # Safety
-    /// `dpy` must be a valid, open X11 `Display` pointer that outlives the returned [`Drw`].
-    pub unsafe fn create(dpy: *mut Display, screen: c_int, root: Window, w: i32, h: i32) -> Self {
+    pub fn create(
+        conn: Arc<RustConnection>,
+        screen_num: usize,
+        root: Window,
+        w: i32,
+        h: i32,
+    ) -> Self {
         let cw = w.max(1);
         let ch = h.max(1);
-        // SAFETY: `dpy` is a valid open X11 display handle.
-        let (drawable, gc) = unsafe {
-            let depth = xlib::XDefaultDepth(dpy, screen) as c_uint;
-            let pm = xlib::XCreatePixmap(dpy, root as xlib::Drawable, cw as c_uint, ch as c_uint, depth);
-            let gc = xlib::XCreateGC(dpy, root as xlib::Drawable, 0, ptr::null_mut());
-            xlib::XSetLineAttributes(
-                dpy,
-                gc,
-                1,
-                xlib::LineSolid,
-                xlib::CapButt,
-                xlib::JoinMiter,
-            );
-            (pm, gc)
-        };
+        let root_u32 = root as u32;
+        let visual = VisualFormat::from_connection(&conn, screen_num);
+
+        let drawable = conn.generate_id().unwrap_or(0);
+        if drawable != 0 {
+            let _ = conn.create_pixmap(visual.depth, drawable, root_u32, cw as u16, ch as u16);
+        }
+
+        let gc = conn.generate_id().unwrap_or(0);
+        if gc != 0 {
+            let gc_aux = CreateGCAux::new()
+                .line_width(1)
+                .line_style(LineStyle::SOLID)
+                .cap_style(CapStyle::BUTT)
+                .join_style(JoinStyle::MITER);
+            let _ = conn.create_gc(gc, root_u32, &gc_aux);
+        }
+
+        let mut fontdb = Database::new();
+        fontdb.load_system_fonts();
+        let fallback = FallbackBuckets::from_db(&fontdb);
+
         Self {
-            dpy,
-            screen,
-            root,
+            conn,
+            screen_num,
+            root: root_u32,
             w: cw,
             h: ch,
+            visual,
             drawable,
             gc,
+            fontdb,
+            loaded_face_ids: HashSet::new(),
+            fallback,
+            primary_px_size: 16.0,
+            scale_ctx: ScaleContext::new(),
             fonts: Vec::new(),
             nomatches: [0; 128],
             ellipsis_width: None,
@@ -134,7 +489,7 @@ impl Drw {
         self.h
     }
 
-    pub fn gc(&self) -> GC {
+    pub fn gc(&self) -> u32 {
         self.gc
     }
 
@@ -152,97 +507,173 @@ impl Drw {
         let ch = h.max(1);
         self.w = cw;
         self.h = ch;
-        // SAFETY: `self.dpy` is valid; old pixmap is freed before replacement.
-        unsafe {
-            if self.drawable != 0 {
-                xlib::XFreePixmap(self.dpy, self.drawable);
-            }
-            let depth = xlib::XDefaultDepth(self.dpy, self.screen) as c_uint;
-            self.drawable = xlib::XCreatePixmap(
-                self.dpy,
-                self.root as xlib::Drawable,
-                cw as c_uint,
-                ch as c_uint,
-                depth,
+        if self.drawable != 0 {
+            let _ = self.conn.free_pixmap(self.drawable);
+        }
+        self.drawable = self.conn.generate_id().unwrap_or(0);
+        if self.drawable != 0 {
+            let _ = self.conn.create_pixmap(
+                self.visual.depth,
+                self.drawable,
+                self.root,
+                cw as u16,
+                ch as u16,
             );
         }
     }
 
-    fn free_fonts(&mut self) {
-        for f in self.fonts.drain(..) {
-            // SAFETY: Each font and optional pattern was allocated by Xft/Fontconfig.
-            unsafe {
-                if !f.pattern.is_null() {
-                    fc::FcPatternDestroy(f.pattern);
-                }
-                if !f.xfont.is_null() {
-                    xft::XftFontClose(self.dpy, f.xfont);
-                }
-            }
-        }
-    }
-
-    fn xfont_create(&self, fontname: &str) -> Option<Fnt> {
-        let Ok(cname) = CString::new(fontname) else {
-            eprintln!("error, cannot load font from name: '{fontname}'");
-            return None;
+    fn read_face_bytes(&self, id: FontId) -> Option<(Arc<Vec<u8>>, u32)> {
+        let face = self.fontdb.face(id)?;
+        let index = face.index;
+        let bytes = match &face.source {
+            FontSource::Binary(data) => Arc::new(data.as_ref().as_ref().to_vec()),
+            FontSource::File(path) => Arc::new(fs::read(path).ok()?),
         };
-        // SAFETY: `self.dpy` and `cname` are valid.
-        unsafe {
-            let xf = xft::XftFontOpenName(self.dpy, self.screen, cname.as_ptr());
-            if xf.is_null() {
-                eprintln!("error, cannot load font from name: '{fontname}'");
-                return None;
-            }
-            let pat = fc::FcNameParse(cname.as_ptr() as *const fc::FcChar8);
-            if pat.is_null() {
-                eprintln!("error, cannot parse font name to pattern: '{fontname}'");
-                xft::XftFontClose(self.dpy, xf);
-                return None;
-            }
-            let asc = (*xf).ascent;
-            let desc = (*xf).descent;
-            Some(Fnt {
-                xfont: xf,
-                pattern: pat,
-                h: (asc + desc).max(1),
-                ascent: asc,
-            })
-        }
+        Some((bytes, index))
     }
 
-    /// Load a set of Xft fonts, freeing any previously loaded fonts and resetting caches.
+    fn fnt_from_bytes(data: Arc<Vec<u8>>, index: u32, px_size: f32) -> Option<Fnt> {
+        let font_ref = FontRef::from_index(&data, index as usize)?;
+        let metrics = font_ref.metrics(&[]).scale(px_size);
+        let ascent = metrics.ascent.ceil().max(1.0) as i32;
+        let descent = metrics.descent.ceil().max(0.0) as i32;
+        let h = (ascent + descent).max(1);
+        Some(Fnt {
+            data,
+            index,
+            px_size,
+            h,
+            ascent,
+            charmap_cache: HashMap::new(),
+            glyph_cache: HashMap::new(),
+        })
+    }
+
+    fn build_fnt(&self, id: FontId, px_size: f32) -> Option<Fnt> {
+        let (data, index) = self.read_face_bytes(id)?;
+        Self::fnt_from_bytes(data, index, px_size)
+    }
+
+    fn query_font_spec(&self, parsed: &ParsedFontSpec<'_>) -> Option<FontId> {
+        let fam = parsed.family;
+        if fam.is_empty() {
+            return None;
+        }
+        let family_enum = match fam.to_ascii_lowercase().as_str() {
+            "monospace" | "mono" => Family::Monospace,
+            "sans" | "sans-serif" => Family::SansSerif,
+            "serif" => Family::Serif,
+            "cursive" => Family::Cursive,
+            "fantasy" => Family::Fantasy,
+            _ => Family::Name(fam),
+        };
+        let query = Query {
+            families: &[family_enum],
+            weight: parsed.weight,
+            style: parsed.style,
+            ..Query::default()
+        };
+        if let Some(id) = self.fontdb.query(&query) {
+            return Some(id);
+        }
+        // Fallback: try case-insensitive family match among installed faces.
+        let lower = fam.to_ascii_lowercase();
+        self.fontdb
+            .faces()
+            .find(|face| {
+                face.families
+                    .iter()
+                    .any(|(name, _)| name.to_ascii_lowercase() == lower)
+            })
+            .map(|face| face.id)
+    }
+
+    /// Load a set of fonts, clearing any previously loaded fonts and resetting caches.
     pub fn fontset_create(&mut self, font_names: &[String]) -> usize {
-        self.free_fonts();
+        self.fonts.clear();
+        self.loaded_face_ids.clear();
+        let mut first_px_size: Option<f32> = None;
+
         for name in font_names {
-            if let Some(f) = self.xfont_create(name) {
-                self.fonts.push(f);
+            let parsed = parse_font_spec(name);
+            if first_px_size.is_none() {
+                first_px_size = Some(parsed.px_size);
+            }
+            if let Some(id) = self.query_font_spec(&parsed)
+                && let Some(fnt) = self.build_fnt(id, parsed.px_size)
+            {
+                if self.fonts.is_empty() {
+                    self.primary_px_size = parsed.px_size;
+                }
+                self.loaded_face_ids.insert(id);
+                self.fonts.push(fnt);
             }
         }
+
+        // If names were supplied but none matched directly (e.g. custom font absent on CI),
+        // fall back to system monospace/sans-serif like Fontconfig does.
+        if self.fonts.is_empty() && !font_names.is_empty() {
+            let px_size = first_px_size.unwrap_or(16.0);
+            let fallback_id = self
+                .fontdb
+                .query(&Query {
+                    families: &[Family::Monospace, Family::SansSerif, Family::Serif],
+                    ..Query::default()
+                })
+                .or_else(|| self.fallback.first_any());
+            if let Some(id) = fallback_id
+                && let Some(fnt) = self.build_fnt(id, px_size)
+            {
+                self.primary_px_size = px_size;
+                self.loaded_face_ids.insert(id);
+                self.fonts.push(fnt);
+            }
+        }
+
         self.nomatches = [0; 128];
         self.ellipsis_width = None;
         self.invalid_width = None;
         self.fonts.len()
     }
 
-    /// Allocate a single Xft color by X11 color name or `#RRGGBB`.
-    pub fn clr_create(&self, clrname: &str) -> Result<(XftColor, Pixel), X11Error> {
-        let Ok(cname) = CString::new(clrname) else {
-            return Err(X11Error::ColorAllocFailed(clrname.to_string()));
-        };
-        // SAFETY: `self.dpy` and `cname` are valid.
-        unsafe {
-            let mut clr: XftColor = std::mem::zeroed();
-            let vis = xlib::XDefaultVisual(self.dpy, self.screen);
-            let cmap = xlib::XDefaultColormap(self.dpy, self.screen);
-            if xft::XftColorAllocName(self.dpy, vis, cmap, cname.as_ptr(), &mut clr) == 0 {
-                return Err(X11Error::ColorAllocFailed(clrname.to_string()));
-            }
-            // Match dwm `drw.c`: ensure opaque alpha channel for compositors.
-            clr.pixel |= 0xff_u64 << 24;
-            let px = clr.pixel;
-            Ok((clr, px))
+    /// Allocate a single color by `#RRGGBB` / `#RGB` or X11 named color.
+    pub fn clr_create(&self, clrname: &str) -> Result<(RgbColor, Pixel), X11Error> {
+        if let Some((r, g, b)) = parse_hex_color(clrname) {
+            let pixel = if self.visual.is_true_color {
+                u64::from(self.visual.encode_rgb(r, g, b))
+            } else {
+                let cmap = self.conn.setup().roots[self.screen_num].default_colormap;
+                let r16 = u16::from(r) * 257;
+                let g16 = u16::from(g) * 257;
+                let b16 = u16::from(b) * 257;
+                let reply = self
+                    .conn
+                    .alloc_color(cmap, r16, g16, b16)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .ok_or_else(|| X11Error::ColorAllocFailed(clrname.to_string()))?;
+                u64::from(reply.pixel) | (0xFF_u64 << 24)
+            };
+            let clr = RgbColor { r, g, b, pixel };
+            return Ok((clr, pixel));
         }
+
+        let cmap = self.conn.setup().roots[self.screen_num].default_colormap;
+        let reply = self
+            .conn
+            .alloc_named_color(cmap, clrname.as_bytes())
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .ok_or_else(|| X11Error::ColorAllocFailed(clrname.to_string()))?;
+        let r = (reply.exact_red >> 8) as u8;
+        let g = (reply.exact_green >> 8) as u8;
+        let b = (reply.exact_blue >> 8) as u8;
+        let pixel = if self.visual.is_true_color {
+            u64::from(self.visual.encode_rgb(r, g, b))
+        } else {
+            u64::from(reply.pixel) | (0xFF_u64 << 24)
+        };
+        Ok((RgbColor { r, g, b, pixel }, pixel))
     }
 
     /// Allocate a 3-color scheme `(fg, bg, border)`.
@@ -253,21 +684,8 @@ impl Drw {
         border: &str,
     ) -> Result<ColorScheme, X11Error> {
         let (c_fg, p_fg) = self.clr_create(fg)?;
-        let (c_bg, p_bg) = match self.clr_create(bg) {
-            Ok(v) => v,
-            Err(e) => {
-                self.clr_free(c_fg);
-                return Err(e);
-            }
-        };
-        let (c_bd, p_bd) = match self.clr_create(border) {
-            Ok(v) => v,
-            Err(e) => {
-                self.clr_free(c_fg);
-                self.clr_free(c_bg);
-                return Err(e);
-            }
-        };
+        let (c_bg, p_bg) = self.clr_create(bg)?;
+        let (c_bd, p_bd) = self.clr_create(border)?;
         Ok(ColorScheme {
             fg: c_fg,
             bg: c_bg,
@@ -278,21 +696,8 @@ impl Drw {
         })
     }
 
-    fn clr_free(&self, mut clr: XftColor) {
-        // SAFETY: `clr` was allocated on `(self.dpy, self.screen)`.
-        unsafe {
-            let vis = xlib::XDefaultVisual(self.dpy, self.screen);
-            let cmap = xlib::XDefaultColormap(self.dpy, self.screen);
-            xft::XftColorFree(self.dpy, vis, cmap, &mut clr);
-        }
-    }
-
-    /// Free all three colors in a [`ColorScheme`].
-    pub fn scm_free(&self, scm: ColorScheme) {
-        self.clr_free(scm.fg);
-        self.clr_free(scm.bg);
-        self.clr_free(scm.border);
-    }
+    /// Free a [`ColorScheme`] (no-op for pure-Rust color values; kept for API compatibility).
+    pub fn scm_free(&self, _scm: ColorScheme) {}
 
     /// Draw a filled or outlined rectangle onto the off-screen pixmap.
     #[allow(clippy::too_many_arguments)]
@@ -307,30 +712,25 @@ impl Drw {
         invert: bool,
     ) {
         let pixel = if invert { scm.bg_pixel } else { scm.fg_pixel };
-        // SAFETY: `self.dpy`, `self.drawable`, and `self.gc` are valid.
-        unsafe {
-            xlib::XSetForeground(self.dpy, self.gc, pixel as c_ulong);
-            if filled {
-                xlib::XFillRectangle(
-                    self.dpy,
-                    self.drawable,
-                    self.gc,
-                    x,
-                    y,
-                    w.max(0) as c_uint,
-                    h.max(0) as c_uint,
-                );
-            } else {
-                xlib::XDrawRectangle(
-                    self.dpy,
-                    self.drawable,
-                    self.gc,
-                    x,
-                    y,
-                    (w - 1).max(0) as c_uint,
-                    (h - 1).max(0) as c_uint,
-                );
-            }
+        let _ = self
+            .conn
+            .change_gc(self.gc, &ChangeGCAux::new().foreground(pixel as u32));
+        if filled {
+            let rect = Rectangle {
+                x: x as i16,
+                y: y as i16,
+                width: w.max(0) as u16,
+                height: h.max(0) as u16,
+            };
+            let _ = self.conn.poly_fill_rectangle(self.drawable, self.gc, &[rect]);
+        } else {
+            let rect = Rectangle {
+                x: x as i16,
+                y: y as i16,
+                width: (w - 1).max(0) as u16,
+                height: (h - 1).max(0) as u16,
+            };
+            let _ = self.conn.poly_rectangle(self.drawable, self.gc, &[rect]);
         }
     }
 
@@ -353,126 +753,255 @@ impl Drw {
             return;
         }
         let scaled = scale_polygon(x, y, ow, oh, sw, sh, filled, points);
-        let mut xpts: Vec<XPoint> = scaled
+        let xpts: Vec<Point> = scaled
             .into_iter()
-            .map(|(px, py)| XPoint {
+            .map(|(px, py)| Point {
                 x: px as i16,
                 y: py as i16,
             })
             .collect();
-        // SAFETY: `xpts` pointer is valid for `xpts.len()` elements.
-        unsafe {
-            xlib::XSetForeground(self.dpy, self.gc, scm.fg_pixel as c_ulong);
-            if filled {
-                xlib::XFillPolygon(
-                    self.dpy,
-                    self.drawable,
-                    self.gc,
-                    xpts.as_mut_ptr(),
-                    xpts.len() as c_int,
-                    shape as c_int,
-                    xlib::CoordModeOrigin,
-                );
-            } else {
-                xlib::XDrawLines(
-                    self.dpy,
-                    self.drawable,
-                    self.gc,
-                    xpts.as_mut_ptr(),
-                    xpts.len() as c_int,
-                    xlib::CoordModeOrigin,
-                );
-            }
+        let _ = self
+            .conn
+            .change_gc(self.gc, &ChangeGCAux::new().foreground(scm.fg_pixel as u32));
+        if filled {
+            let poly_shape = match shape {
+                0 => PolyShape::COMPLEX,
+                1 => PolyShape::NONCONVEX,
+                2 => PolyShape::CONVEX,
+                _ => PolyShape::NONCONVEX,
+            };
+            let _ = self
+                .conn
+                .fill_poly(self.drawable, self.gc, poly_shape, CoordMode::ORIGIN, &xpts);
+        } else {
+            let _ = self
+                .conn
+                .poly_line(CoordMode::ORIGIN, self.drawable, self.gc, &xpts);
         }
     }
 
-    fn font_get_exts_width(&self, font: &Fnt, bytes: &[u8]) -> u32 {
-        if font.xfont.is_null() || bytes.is_empty() {
+    fn font_get_exts_width(font: &mut Fnt, bytes: &[u8]) -> u32 {
+        if bytes.is_empty() {
             return 0;
         }
-        // SAFETY: `bytes` is valid for `bytes.len()`.
-        unsafe {
-            let mut ext: XGlyphInfo = std::mem::zeroed();
-            xft::XftTextExtentsUtf8(
-                self.dpy,
-                font.xfont,
-                bytes.as_ptr(),
-                bytes.len() as c_int,
-                &mut ext,
+        let mut total = 0.0f32;
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let (cp, step, _) = utf8_decode(bytes, pos);
+            if step == 0 {
+                break;
+            }
+            let (_, adv) = font.lookup_cp(cp);
+            total += adv;
+            pos += step;
+        }
+        if total > 0.0 {
+            total.round() as u32
+        } else {
+            0
+        }
+    }
+
+    fn char_exists(font: &mut Fnt, cp: u32) -> bool {
+        font.lookup_cp(cp).0 != 0
+    }
+
+    fn probe_bucket_for_cp(&mut self, bucket: &[FontId], cp: u32) -> Option<Fnt> {
+        let px_size = self.primary_px_size;
+        for &id in bucket {
+            if self.loaded_face_ids.contains(&id) {
+                continue;
+            }
+            let Some((data, index)) = self.read_face_bytes(id) else {
+                continue;
+            };
+            let has_cp = FontRef::from_index(&data, index as usize)
+                .is_some_and(|fr| fr.charmap().map(cp) != 0);
+            if has_cp {
+                let fnt = Self::fnt_from_bytes(data, index, px_size)?;
+                self.loaded_face_ids.insert(id);
+                return Some(fnt);
+            }
+        }
+        None
+    }
+
+    fn match_fallback_font(&mut self, cp: u32) -> Option<Fnt> {
+        let is_emoji_or_sym = cp >= 0x1F000 || (0x2190..=0x2BFF).contains(&cp);
+        let is_cjk = (0x2E80..=0x9FFF).contains(&cp)
+            || (0xAC00..=0xD7AF).contains(&cp)
+            || (0xF900..=0xFAFF).contains(&cp)
+            || (0xFF00..=0xFFEF).contains(&cp);
+
+        let order: [usize; 4] = if is_emoji_or_sym {
+            [1, 0, 3, 2] // emoji -> common -> other -> cjk
+        } else if is_cjk {
+            [2, 0, 3, 1] // cjk -> common -> other -> emoji
+        } else {
+            [0, 3, 1, 2] // common -> other -> emoji -> cjk
+        };
+
+        for idx in order {
+            let bucket: Vec<FontId> = match idx {
+                0 => self.fallback.common.clone(),
+                1 => self.fallback.emoji.clone(),
+                2 => self.fallback.cjk.clone(),
+                _ => self.fallback.other.clone(),
+            };
+            if let Some(fnt) = self.probe_bucket_for_cp(&bucket, cp) {
+                return Some(fnt);
+            }
+        }
+        None
+    }
+
+    fn render_run_to_canvas(
+        scale_ctx: &mut ScaleContext,
+        canvas: &mut TextCanvas,
+        font: &mut Fnt,
+        fg: RgbColor,
+        start_x: i32,
+        baseline_y: i32,
+        bytes: &[u8],
+    ) {
+        let mut pen_x = start_x as f32;
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let (cp, step, _) = utf8_decode(bytes, pos);
+            if step == 0 {
+                break;
+            }
+            let (gid, adv) = font.lookup_cp(cp);
+            if let Some(image) = font.render_glyph(scale_ctx, gid) {
+                let gx = pen_x.round() as i32 + image.placement.left;
+                let gy = baseline_y - image.placement.top;
+                let gw = image.placement.width as usize;
+                let gh = image.placement.height as usize;
+
+                match image.content {
+                    Content::Mask => {
+                        for row in 0..gh {
+                            for col in 0..gw {
+                                let a = image.data[row * gw + col];
+                                canvas.blend_pixel(
+                                    gx + col as i32,
+                                    gy + row as i32,
+                                    fg.r,
+                                    fg.g,
+                                    fg.b,
+                                    a,
+                                );
+                            }
+                        }
+                    }
+                    Content::Color => {
+                        for row in 0..gh {
+                            for col in 0..gw {
+                                let base = (row * gw + col) * 4;
+                                if base + 3 < image.data.len() {
+                                    canvas.blend_pixel(
+                                        gx + col as i32,
+                                        gy + row as i32,
+                                        image.data[base],
+                                        image.data[base + 1],
+                                        image.data[base + 2],
+                                        image.data[base + 3],
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Content::SubpixelMask => {
+                        for row in 0..gh {
+                            for col in 0..gw {
+                                let base = (row * gw + col) * 4;
+                                if base + 2 < image.data.len() {
+                                    let a = ((u16::from(image.data[base])
+                                        + u16::from(image.data[base + 1])
+                                        + u16::from(image.data[base + 2]))
+                                        / 3) as u8;
+                                    canvas.blend_pixel(
+                                        gx + col as i32,
+                                        gy + row as i32,
+                                        fg.r,
+                                        fg.g,
+                                        fg.b,
+                                        a,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            pen_x += adv;
+            pos += step;
+        }
+    }
+
+    fn upload_canvas(&self, canvas: &TextCanvas) {
+        if canvas.dirty_min_x >= canvas.dirty_max_x
+            || canvas.height == 0
+            || self.drawable == 0
+            || self.gc == 0
+        {
+            return;
+        }
+        let dirty_x0 = canvas.dirty_min_x;
+        let dirty_w = canvas.dirty_max_x - dirty_x0;
+        let bpp = self.visual.bytes_per_pixel();
+        let row_bytes = dirty_w * bpp;
+        if row_bytes == 0 {
+            return;
+        }
+        // Keep each PutImage request well below the X11 server's max request size.
+        let max_req = self
+            .conn
+            .maximum_request_bytes()
+            .saturating_sub(64)
+            .max(row_bytes);
+        let max_rows = (max_req / row_bytes).max(1);
+
+        let mut start_row = 0usize;
+        while start_row < canvas.height {
+            let chunk_rows = (canvas.height - start_row).min(max_rows);
+            let mut raw = vec![0u8; chunk_rows * row_bytes];
+            for r in 0..chunk_rows {
+                let src_row = start_row + r;
+                for c in 0..dirty_w {
+                    let [red, green, blue] = canvas.pixels[src_row * canvas.width + dirty_x0 + c];
+                    let px = self.visual.encode_rgb(red, green, blue);
+                    let off = (r * dirty_w + c) * bpp;
+                    self.visual.write_pixel(&mut raw[off..off + bpp], px);
+                }
+            }
+            let _ = self.conn.put_image(
+                ImageFormat::Z_PIXMAP,
+                self.drawable,
+                self.gc,
+                dirty_w as u16,
+                chunk_rows as u16,
+                (canvas.origin_x + dirty_x0 as i32) as i16,
+                (canvas.origin_y + start_row as i32) as i16,
+                0,
+                self.visual.depth,
+                &raw,
             );
-            if ext.xOff > 0 { ext.xOff as u32 } else { 0 }
-        }
-    }
-
-    fn char_exists(&self, font: &Fnt, cp: u32) -> bool {
-        if font.xfont.is_null() {
-            return false;
-        }
-        // SAFETY: `self.dpy` and `font.xfont` are valid.
-        unsafe { xft::XftCharExists(self.dpy, font.xfont, cp as FcChar32) != 0 }
-    }
-
-    fn match_fallback_font(&self, base_pat: *mut FcPattern, cp: u32) -> Option<Fnt> {
-        if base_pat.is_null() {
-            return None;
-        }
-        // SAFETY: Standard Fontconfig + Xft fallback matching sequence.
-        unsafe {
-            let cs = fc::FcCharSetCreate();
-            if cs.is_null() {
-                return None;
-            }
-            fc::FcCharSetAddChar(cs, cp as FcChar32);
-            let pat = fc::FcPatternDuplicate(base_pat);
-            if pat.is_null() {
-                fc::FcCharSetDestroy(cs);
-                return None;
-            }
-            fc::FcPatternAddCharSet(pat, fc::FC_CHARSET.as_ptr(), cs);
-            fc::FcPatternAddBool(pat, fc::FC_SCALABLE.as_ptr(), fc::FC_TRUE);
-            fc::FcConfigSubstitute(ptr::null_mut(), pat, fc::FC_MATCH_PATTERN);
-            fc::FcDefaultSubstitute(pat);
-
-            let mut res: FcResult = std::mem::zeroed();
-            let matched = xft::XftFontMatch(self.dpy, self.screen, pat, &mut res);
-            fc::FcCharSetDestroy(cs);
-            fc::FcPatternDestroy(pat);
-            if matched.is_null() {
-                return None;
-            }
-            let xf = xft::XftFontOpenPattern(self.dpy, matched);
-            if xf.is_null() {
-                fc::FcPatternDestroy(matched);
-                return None;
-            }
-            if xft::XftCharExists(self.dpy, xf, cp as FcChar32) == 0 {
-                xft::XftFontClose(self.dpy, xf);
-                return None;
-            }
-            let asc = (*xf).ascent;
-            let desc = (*xf).descent;
-            Some(Fnt {
-                xfont: xf,
-                pattern: ptr::null_mut(),
-                h: (asc + desc).max(1),
-                ascent: asc,
-            })
+            start_row += chunk_rows;
         }
     }
 
     #[inline]
     fn nomatch_hash(cp: u32) -> (usize, usize) {
-        let h0 = ((cp >> 16) ^ cp).wrapping_mul(0x21F0AAAD);
-        let h1 = ((h0 >> 15) ^ h0).wrapping_mul(0xD35A2D97);
+        let h0 = ((cp >> 16) ^ cp).wrapping_mul(0x21F0_AAAD);
+        let h1 = ((h0 >> 15) ^ h0).wrapping_mul(0xD35A_2D97);
         let idx0 = (((h1 >> 15) ^ h1) % 128) as usize;
         let idx1 = ((h1 >> 17) % 128) as usize;
         (idx0, idx1)
     }
 
-    /// Measure or render UTF-8 (or raw potentially-invalid byte) text with dynamic Fontconfig
-    /// fallback and ellipsis truncation on overflow.
     #[allow(clippy::too_many_arguments)]
-    pub fn text_bytes(
+    fn text_bytes_inner(
         &mut self,
         scm: Option<&ColorScheme>,
         x: i32,
@@ -483,6 +1012,7 @@ impl Drw {
         bytes: &[u8],
         invert: bool,
         clamp_w: Option<u32>,
+        mut canvas: Option<&mut TextCanvas>,
     ) -> i32 {
         let render = x != 0 || y != 0 || w != 0 || h != 0;
         if self.fonts.is_empty() {
@@ -498,41 +1028,59 @@ impl Drw {
         } else {
             clamp_w.unwrap_or(u32::MAX)
         };
-        let mut xft_draw: *mut XftDraw = ptr::null_mut();
 
+        let mut owned_canvas: Option<TextCanvas> = None;
         if render {
             let Some(s) = scm else {
                 return 0;
             };
-            // SAFETY: `self.dpy`, `self.drawable`, `self.gc` are valid.
-            unsafe {
-                xlib::XSetForeground(
-                    self.dpy,
+            let bg_clr = if invert { s.fg } else { s.bg };
+            if canvas.is_none() {
+                // Fill the full background rectangle via a tiny X11 PolyFillRectangle request,
+                // then upload only the glyph-touched sub-rectangle via PutImage.
+                let _ = self.conn.change_gc(
                     self.gc,
-                    if invert { s.fg_pixel } else { s.bg_pixel } as c_ulong,
+                    &ChangeGCAux::new().foreground(bg_clr.pixel as u32),
                 );
-                xlib::XFillRectangle(self.dpy, self.drawable, self.gc, x, y, w, h);
-            }
-            if w < lpad {
+                let _ = self.conn.poly_fill_rectangle(
+                    self.drawable,
+                    self.gc,
+                    &[Rectangle {
+                        x: x as i16,
+                        y: y as i16,
+                        width: w as u16,
+                        height: h as u16,
+                    }],
+                );
+                if w < lpad || bytes.is_empty() {
+                    return x + w as i32;
+                }
+                owned_canvas = Some(TextCanvas::new(x, y, w as usize, h as usize, bg_clr));
+            } else if w < lpad {
                 return x + w as i32;
             }
-            // SAFETY: Creates XftDraw for our offscreen pixmap, destroyed before return.
-            xft_draw = unsafe {
-                let vis = xlib::XDefaultVisual(self.dpy, self.screen);
-                let cmap = xlib::XDefaultColormap(self.dpy, self.screen);
-                xft::XftDrawCreate(self.dpy, self.drawable, vis, cmap)
-            };
             cur_x += lpad as i32;
             rem_w -= lpad;
         }
 
         if render {
             if self.ellipsis_width.is_none() {
-                let w0 = self.text_bytes(None, 0, 0, 0, 0, 0, b"...", false, None);
+                let w0 = self.text_bytes_inner(None, 0, 0, 0, 0, 0, b"...", false, None, None);
                 self.ellipsis_width = Some(w0.max(0) as u32);
             }
             if self.invalid_width.is_none() {
-                let w0 = self.text_bytes(None, 0, 0, 0, 0, 0, "\u{FFFD}".as_bytes(), false, None);
+                let w0 = self.text_bytes_inner(
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    "\u{FFFD}".as_bytes(),
+                    false,
+                    None,
+                    None,
+                );
                 self.invalid_width = Some(w0.max(0) as u32);
             }
         }
@@ -561,7 +1109,7 @@ impl Drw {
                     let iw = match invalid_w_opt {
                         Some(v) => v,
                         None => {
-                            let w0 = self.text_bytes(
+                            let w0 = self.text_bytes_inner(
                                 None,
                                 0,
                                 0,
@@ -570,6 +1118,7 @@ impl Drw {
                                 0,
                                 "\u{FFFD}".as_bytes(),
                                 false,
+                                None,
                                 None,
                             );
                             let v = w0.max(0) as u32;
@@ -600,15 +1149,15 @@ impl Drw {
 
                 let mut found_idx: Option<usize> = None;
                 let mut tmp_w = 0u32;
-                for (idx, cf) in self.fonts.iter().enumerate() {
+                for (idx, cf) in self.fonts.iter_mut().enumerate() {
                     let ex = if charexists {
                         true
                     } else {
-                        self.char_exists(cf, cp)
+                        Self::char_exists(cf, cp)
                     };
                     if ex {
                         charexists = true;
-                        tmp_w = self.font_get_exts_width(cf, &bytes[pos..pos + char_len]);
+                        tmp_w = Self::font_get_exts_width(cf, &bytes[pos..pos + char_len]);
                         found_idx = Some(idx);
                         break;
                     }
@@ -645,21 +1194,20 @@ impl Drw {
 
             if utf8_str_len > 0 {
                 if render
-                    && !xft_draw.is_null()
-                    && let (Some(s), Some(uf)) = (scm, self.fonts.get(used_font_idx))
+                    && let (Some(s), Some(uf)) = (scm, self.fonts.get_mut(used_font_idx))
                 {
                     let ty = y + (h as i32 - uf.h) / 2 + uf.ascent;
-                    let clr = if invert { &s.bg } else { &s.fg };
-                    // SAFETY: All pointers and slice bounds are valid.
-                    unsafe {
-                        xft::XftDrawStringUtf8(
-                            xft_draw,
-                            clr,
-                            uf.xfont,
+                    let fg = if invert { s.bg } else { s.fg };
+                    let target_canvas = owned_canvas.as_mut().or(canvas.as_deref_mut());
+                    if let Some(c) = target_canvas {
+                        Self::render_run_to_canvas(
+                            &mut self.scale_ctx,
+                            c,
+                            uf,
+                            fg,
                             cur_x,
                             ty,
-                            bytes[start_pos..start_pos + utf8_str_len].as_ptr(),
-                            utf8_str_len as c_int,
+                            &bytes[start_pos..start_pos + utf8_str_len],
                         );
                     }
                 }
@@ -669,7 +1217,8 @@ impl Drw {
 
             if utf8_err && !overflow {
                 if render && rem_w > 0 {
-                    let _ = self.text_bytes(
+                    let target_canvas = owned_canvas.as_mut().or(canvas.as_deref_mut());
+                    let _ = self.text_bytes_inner(
                         scm,
                         cur_x,
                         y,
@@ -679,6 +1228,7 @@ impl Drw {
                         "\u{FFFD}".as_bytes(),
                         invert,
                         None,
+                        target_canvas,
                     );
                 }
                 cur_x = cur_x.saturating_add(err_width as i32);
@@ -686,7 +1236,8 @@ impl Drw {
             }
 
             if render && overflow && ellipsis_rem_w > 0 {
-                let _ = self.text_bytes(
+                let target_canvas = owned_canvas.as_mut().or(canvas.as_deref_mut());
+                let _ = self.text_bytes_inner(
                     scm,
                     ellipsis_x,
                     y,
@@ -696,6 +1247,7 @@ impl Drw {
                     b"...",
                     invert,
                     None,
+                    target_canvas,
                 );
             }
 
@@ -712,31 +1264,43 @@ impl Drw {
                 if self.nomatches[h0] == cp || self.nomatches[h1] == cp {
                     charexists = true;
                     used_font_idx = 0;
+                } else if let Some(fb_font) = self.match_fallback_font(cp) {
+                    let new_idx = self.fonts.len();
+                    self.fonts.push(fb_font);
+                    used_font_idx = new_idx;
+                    charexists = false;
                 } else {
-                    let base_pat = self.fonts.first().map_or(ptr::null_mut(), |f| f.pattern);
-                    if let Some(fb_font) = self.match_fallback_font(base_pat, cp) {
-                        let new_idx = self.fonts.len();
-                        self.fonts.push(fb_font);
-                        used_font_idx = new_idx;
-                        charexists = false;
-                    } else {
-                        let slot = if self.nomatches[h0] != 0 { h1 } else { h0 };
-                        self.nomatches[slot] = cp;
-                        charexists = true;
-                        used_font_idx = 0;
-                    }
+                    let slot = if self.nomatches[h0] != 0 { h1 } else { h0 };
+                    self.nomatches[slot] = cp;
+                    charexists = true;
+                    used_font_idx = 0;
                 }
             }
         }
 
-        if !xft_draw.is_null() {
-            // SAFETY: `xft_draw` was created above.
-            unsafe {
-                xft::XftDrawDestroy(xft_draw);
-            }
+        if let Some(ref c) = owned_canvas {
+            self.upload_canvas(c);
         }
 
         cur_x + if render { rem_w as i32 } else { 0 }
+    }
+
+    /// Measure or render UTF-8 (or raw potentially-invalid byte) text with dynamic font
+    /// fallback and ellipsis truncation on overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_bytes(
+        &mut self,
+        scm: Option<&ColorScheme>,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        lpad: u32,
+        bytes: &[u8],
+        invert: bool,
+        clamp_w: Option<u32>,
+    ) -> i32 {
+        self.text_bytes_inner(scm, x, y, w, h, lpad, bytes, invert, clamp_w, None)
     }
 
     /// Measure or render a `&str` slice.
@@ -790,56 +1354,47 @@ impl Drw {
         if w <= 0 || h <= 0 {
             return;
         }
-        // SAFETY: `self.dpy`, `self.drawable`, `self.gc` are valid.
-        unsafe {
-            xlib::XCopyArea(
-                self.dpy,
-                self.drawable,
-                win as xlib::Drawable,
-                self.gc,
-                x,
-                y,
-                w as c_uint,
-                h as c_uint,
-                x,
-                y,
-            );
-            xlib::XSync(self.dpy, xlib::False);
-        }
+        let _ = self.conn.copy_area(
+            self.drawable,
+            win as u32,
+            self.gc,
+            x as i16,
+            y as i16,
+            x as i16,
+            y as i16,
+            w as u16,
+            h as u16,
+        );
+        let _ = self.conn.flush();
     }
 
     /// Fill a systray window background using the drawing context's GC.
     pub fn fill_window_bg(&self, win: Window, w: u32, h: u32, pixel: Pixel) {
-        // SAFETY: `self.dpy` and `self.gc` are valid.
-        unsafe {
-            xlib::XSetForeground(self.dpy, self.gc, pixel as c_ulong);
-            xlib::XFillRectangle(self.dpy, win as xlib::Drawable, self.gc, 0, 0, w, h);
-        }
-    }
-
-    /// Consume and release all X11/Xft resources owned by this drawing context.
-    /// Called automatically by [`Drop`].
-    fn cleanup(&mut self) {
-        self.free_fonts();
-        // SAFETY: Free pixmap and GC once.
-        unsafe {
-            if self.drawable != 0 {
-                xlib::XFreePixmap(self.dpy, self.drawable);
-                self.drawable = 0;
-            }
-            if !self.gc.is_null() {
-                xlib::XFreeGC(self.dpy, self.gc);
-                self.gc = ptr::null_mut();
-            }
-        }
+        let _ = self
+            .conn
+            .change_gc(self.gc, &ChangeGCAux::new().foreground(pixel as u32));
+        let _ = self.conn.poly_fill_rectangle(
+            win as u32,
+            self.gc,
+            &[Rectangle {
+                x: 0,
+                y: 0,
+                width: w as u16,
+                height: h as u16,
+            }],
+        );
     }
 }
 
 impl Drop for Drw {
     fn drop(&mut self) {
-        self.cleanup();
+        if self.drawable != 0 {
+            let _ = self.conn.free_pixmap(self.drawable);
+            self.drawable = 0;
+        }
+        if self.gc != 0 {
+            let _ = self.conn.free_gc(self.gc);
+            self.gc = 0;
+        }
     }
 }
-
-// Keep c_void import referenced cleanly if needed across platforms.
-const _: *const c_void = ptr::null();

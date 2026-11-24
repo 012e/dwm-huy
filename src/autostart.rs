@@ -160,12 +160,11 @@ pub struct SystemCommandRunner;
 
 impl CommandRunner for SystemCommandRunner {
     fn spawn_detached(&mut self, argv: &[String]) {
-        util::spawn_detached(None, argv);
+        util::spawn_detached(argv);
     }
 
     fn spawn_wait_ok(&mut self, argv: &[String]) -> bool {
-        let status = util::spawn_wait(None, argv);
-        status >= 0 && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+        util::spawn_wait(argv) == 0
     }
 }
 

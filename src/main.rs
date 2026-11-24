@@ -1,11 +1,13 @@
 //! `dwm` binary entrypoint.
 
+#![forbid(unsafe_code)]
+
 use std::process::ExitCode;
 
 use dwm::config::Config;
 use dwm::util;
 use dwm::wm::WindowManager;
-use dwm::x11::xlib_backend::XlibBackend;
+use dwm::x11::x11rb_backend::X11rbBackend;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -22,13 +24,13 @@ fn main() -> ExitCode {
     }
 
     let loc_ok = util::set_locale_ctype();
-    let x_sup = XlibBackend::supports_locale();
+    let x_sup = X11rbBackend::supports_locale();
     if !loc_ok || !x_sup {
         eprintln!("warning: no locale support");
     }
 
     let cfg = Config::default();
-    let backend = match XlibBackend::connect(None, &cfg, true) {
+    let backend = match X11rbBackend::connect(None, &cfg, true) {
         Ok(b) => b,
         Err(err) => {
             eprintln!("{err}");
