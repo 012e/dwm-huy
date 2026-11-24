@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -171,7 +172,9 @@ LEAN_EXPORT lean_obj_res posix_spawn_wait(b_lean_obj_arg dpy_obj, b_lean_obj_arg
 }
 
 LEAN_EXPORT lean_obj_res posix_is_executable(b_lean_obj_arg path_obj) {
-  return ok_bool(access(lean_string_cstr(path_obj), X_OK) == 0);
+  const char *path = lean_string_cstr(path_obj);
+  struct stat sb;
+  return ok_bool(stat(path, &sb) == 0 && S_ISREG(sb.st_mode) && access(path, X_OK) == 0);
 }
 
 /* =========================================================================

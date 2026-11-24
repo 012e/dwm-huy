@@ -42,7 +42,7 @@ install: all
 	rm -f dwm
 	if [ -z "${DESTDIR}" ]; then \
 		$(if $(SUDO_USER),sudo -u $(SUDO_USER) )mkdir -p "$(USER_HOME)/.local/share" && \
-		rm -f "$(USER_HOME)/.local/share/dwm" && \
+		$(if $(SUDO_USER),sudo -u $(SUDO_USER) )rm -f "$(USER_HOME)/.local/share/dwm" && \
 		$(if $(SUDO_USER),sudo -u $(SUDO_USER) )ln -s "$(CURDIR)/autostart" "$(USER_HOME)/.local/share/dwm"; \
 	fi
 

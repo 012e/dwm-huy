@@ -388,6 +388,15 @@ private def testRulesMonitorsAndPertag : IO Unit := do
   assertEq "computeNumlockMask Mod2" (Pure.computeNumlockMask 77 1 #[0, 0, 0, 0, 77, 0, 0, 0]) X11.Mod2Mask
   assertEq "computeNumlockMask multi key/mod" (Pure.computeNumlockMask 77 2 #[0, 0, 0, 0, 0, 0, 0, 0, 12, 77, 0, 0, 0, 0, 0, 0]) X11.Mod2Mask
 
+  -- Motion throttling: initial event, normal rate, 32-bit wraparound, zero rate
+  assertEq "throttle first t=0" (Pure.shouldThrottleMotion 0 0 120) false
+  assertEq "throttle first t=5" (Pure.shouldThrottleMotion 0 5 120) false
+  assertEq "throttle within 8ms" (Pure.shouldThrottleMotion 1000 1008 120) true
+  assertEq "throttle past 8ms" (Pure.shouldThrottleMotion 1000 1009 120) false
+  assertEq "throttle 32-bit wrap within 8ms" (Pure.shouldThrottleMotion 0xFFFFFFFF 5 120) true
+  assertEq "throttle 32-bit wrap past 8ms" (Pure.shouldThrottleMotion 0xFFFFFFFF 9 120) false
+  assertEq "throttle zero refreshrate" (Pure.shouldThrottleMotion 1000 1001 0) false
+
 private def testConfigParity : IO Unit := do
   assertEq "tags.size" Config.tags.size 10
   assertEq "scratchpads.size" Config.scratchpads.size 3
@@ -437,8 +446,6 @@ private def testLiveX11AndDrw : IO Unit := do
     let scm ← Drw.scmCreate drw nfg nbg nbd
     Drw.setScheme drw scm
 
-    -- Invalid UTF-8 width measured BEFORE any render call (tests lazy invalidWidth computation)
-    let badStr := String.fromUTF8! "ok".toUTF8
     assertEq "drw empty width" (← Drw.fontsetGetWidth drw "") 0
     let asciiW ← Drw.fontsetGetWidth drw "Hello, world!"
     assertTrue "drw ascii width > 0" (asciiW > 0)
@@ -513,7 +520,12 @@ private def testLiveX11AndDrw : IO Unit := do
       | throw <| IO.userError "FAIL: expected invalid-utf8 title"
     let badW ← Drw.fontsetGetWidth drw badTitle
     assertTrue "drw invalid utf8 width > 0" (badW > 0)
-    let _ ← Drw.text drw 0 0 100 24 4 badTitle false
+    let badClamp ← Drw.fontsetGetWidthClamp drw badTitle 10
+    assertTrue "drw invalid utf8 clamp <= 10" (badClamp <= 10 && badClamp > 0)
+    let endBad1 ← Drw.text drw 0 0 100 24 4 badTitle false
+    assertEq "drw invalid utf8 render returns x+w" endBad1 100
+    let endBad2 ← Drw.text drw 0 0 12 24 0 badTitle false
+    assertEq "drw invalid utf8 narrow overflow returns x+w" endBad2 12
 
     -- Transient-for hint: None (0) vs valid parent window
     X11.setTransientForHint dpy w X11.noneWin
@@ -556,10 +568,13 @@ private def testLiveX11AndDrw : IO Unit := do
     let stPy ← X11.spawnWait dpy #["python3", "-c", "import subprocess; subprocess.run(['true'], check=True)"]
     assertEq "spawnWait child subprocess ok under SIGCHLD" stPy 0
 
+    -- Verify isExecutable rejects directories and accepts executable regular files
+    assertEq "isExecutable rejects /tmp dir" (← X11.isExecutable "/tmp") false
+    assertEq "isExecutable accepts /bin/sh" (← X11.isExecutable "/bin/sh") true
+
     X11.destroyWindow dpy w
     Drw.scmFree drw scm
     Drw.free drw
-    let _ := badStr
   finally
     X11.closeDisplay dpy
   IO.println "All dwm-lean live X11/Drw/FFI tests passed!"

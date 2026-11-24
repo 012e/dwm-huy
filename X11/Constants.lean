@@ -88,6 +88,7 @@ def Convex : UInt32 := 2
 
 def NotifyNormal : Int := 0
 def NotifyInferior : Int := 2
+def MappingModifier : Int := 0
 def MappingKeyboard : Int := 1
 def PropertyDelete : Int := 1
 

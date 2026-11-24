@@ -290,4 +290,8 @@ def pertagOnToggleView (p : Pertag) (newTagset : UInt32) (numRegularTags : Nat) 
   else
     p
 
+def shouldThrottleMotion (lastTime curTime refreshrate : UInt64) : Bool :=
+  lastTime != 0 && refreshrate > 0 &&
+    (curTime.toUInt32 - lastTime.toUInt32).toUInt64 <= (1000 / refreshrate)
+
 end Dwm.Pure

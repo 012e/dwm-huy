@@ -28,8 +28,8 @@ structure Drw where
   fonts : IO.Ref (Array Fnt)
   scheme : IO.Ref (Option ColorScheme)
   nomatches : IO.Ref (Array UInt32)
-  ellipsisWidth : IO.Ref Nat
-  invalidWidth : IO.Ref Nat
+  ellipsisWidth : IO.Ref (Option Nat)
+  invalidWidth : IO.Ref (Option Nat)
 
 def create (dpy : X11.Display) (screen : Int32) (root : X11.Window)
     (w h : Int) : IO Drw := do
@@ -46,8 +46,8 @@ def create (dpy : X11.Display) (screen : Int32) (root : X11.Window)
     fonts := ← IO.mkRef #[]
     scheme := ← IO.mkRef none
     nomatches := ← IO.mkRef (Array.replicate 128 0)
-    ellipsisWidth := ← IO.mkRef 0
-    invalidWidth := ← IO.mkRef 0
+    ellipsisWidth := ← IO.mkRef none
+    invalidWidth := ← IO.mkRef none
   }
 
 def resize (drw : Drw) (w h : Int) : IO Unit := do
@@ -70,7 +70,9 @@ def fontsetFree (dpy : X11.Display) (fonts : Array Fnt) : IO Unit := do
 
 def free (drw : Drw) : IO Unit := do
   let pm ← drw.drawable.get
-  if pm != 0 then X11.freePixmap drw.dpy pm
+  if pm != 0 then
+    X11.freePixmap drw.dpy pm
+    drw.drawable.set 0
   X11.freeGC drw.dpy drw.gc
   let fonts ← drw.fonts.get
   fontsetFree drw.dpy fonts
@@ -102,8 +104,8 @@ def fontsetCreate (drw : Drw) (fontNames : Array String) : IO (Array Fnt) := do
       res := res.push f
   drw.fonts.set res
   drw.nomatches.set (Array.replicate 128 0)
-  drw.ellipsisWidth.set 0
-  drw.invalidWidth.set 0
+  drw.ellipsisWidth.set none
+  drw.invalidWidth.set none
   return res
 
 def clrCreate (drw : Drw) (clrname : String) : IO (X11.XftColor × X11.Pixel) := do
@@ -200,17 +202,15 @@ partial def text (drw : Drw) (x y : Int) (w h lpad : Nat) (str : String)
     remW := remW - lpad
 
   if render then
-    let ewCached ← drw.ellipsisWidth.get
-    if ewCached == 0 then
+    if (← drw.ellipsisWidth.get).isNone then
       let w0 ← text drw 0 0 0 0 0 "..." false
-      drw.ellipsisWidth.set w0.toNat
-    let iwCached ← drw.invalidWidth.get
-    if iwCached == 0 then
+      drw.ellipsisWidth.set (some w0.toNat)
+    if (← drw.invalidWidth.get).isNone then
       let w0 ← text drw 0 0 0 0 0 "\uFFFD" false
-      drw.invalidWidth.set w0.toNat
+      drw.invalidWidth.set (some w0.toNat)
 
-  let ellipsisW ← drw.ellipsisWidth.get
-  let mut invalidW ← drw.invalidWidth.get
+  let ellipsisW := (← drw.ellipsisWidth.get).getD 0
+  let mut invalidWOpt ← drw.invalidWidth.get
   let bytes := str.toUTF8
   let mut pos : Nat := 0
   let mut usedFontIdx : Nat := 0
@@ -226,13 +226,34 @@ partial def text (drw : Drw) (x y : Int) (w h lpad : Nat) (str : String)
     let mut utf8StrLen : Nat := 0
     let mut ellipsisLen : Nat := 0
     let mut utf8Err := false
+    let mut errWidth : Nat := 0
     let mut nextFontIdx : Option Nat := none
 
     while pos < bytes.size do
       let (cp, charLen, isErr) := Util.utf8Decode bytes pos
       if isErr then
-        utf8Err := true
-        pos := pos + charLen
+        let iw ← match invalidWOpt with
+          | some wNat => pure wNat
+          | none =>
+            let w0 ← text drw 0 0 0 0 0 "\uFFFD" false
+            let wNat := w0.toNat
+            drw.invalidWidth.set (some wNat)
+            invalidWOpt := some wNat
+            pure wNat
+        if ew + ellipsisW <= remW then
+          ellipsisX := curX + Int.ofNat ew
+          ellipsisRemW := remW - ew
+          ellipsisLen := utf8StrLen
+        if ew + iw > remW then
+          overflow := true
+          if !render then
+            curX := curX + Int.ofNat iw
+          else
+            utf8StrLen := ellipsisLen
+        else
+          utf8Err := true
+          errWidth := iw
+          pos := pos + charLen
         break
       let mut foundIdx : Option Nat := none
       let mut tmpW : Nat := 0
@@ -279,22 +300,11 @@ partial def text (drw : Drw) (x y : Int) (w h lpad : Nat) (str : String)
       curX := curX + Int.ofNat ew
       remW := remW - ew
 
-    if utf8Err then
-      let iw ← do
-        if invalidW != 0 then pure invalidW
-        else
-          let w0 ← text drw 0 0 0 0 0 "\uFFFD" false
-          let wNat := w0.toNat
-          drw.invalidWidth.set wNat
-          invalidW := wNat
-          pure wNat
-      if !render || iw < remW then
-        if render then
-          let _ ← text drw curX y remW h 0 "\uFFFD" invert
-        else if iw > remW then
-          overflow := true
-        curX := curX + Int.ofNat iw
-        remW := remW - iw
+    if utf8Err && !overflow then
+      if render && remW > 0 then
+        let _ ← text drw curX y remW h 0 "\uFFFD" invert
+      curX := curX + Int.ofNat errWidth
+      remW := remW - errWidth
 
     if render && overflow && ellipsisRemW > 0 then
       let _ ← text drw ellipsisX y ellipsisRemW h 0 "..." invert

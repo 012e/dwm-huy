@@ -140,4 +140,14 @@ theorem selectFocusStack_nil (sel : X11.Window) (delta : Int) :
   unfold Pure.selectFocusStack
   split <;> simp
 
+theorem shouldThrottleMotion_first (curTime refreshrate : UInt64) :
+    Pure.shouldThrottleMotion 0 curTime refreshrate = false := by
+  unfold Pure.shouldThrottleMotion
+  simp
+
+theorem shouldThrottleMotion_zero_rate (lastTime curTime : UInt64) :
+    Pure.shouldThrottleMotion lastTime curTime 0 = false := by
+  unfold Pure.shouldThrottleMotion
+  simp
+
 end Dwm.Proofs

@@ -153,7 +153,7 @@ def updateBarPos (monId : MonId) : DwmM Unit := do
     let wy0 := m.my
     let wh0 := m.mh
     if m.showbar then
-      let wh1 := wh0 - bh
+      let wh1 := Util.maxInt 1 (wh0 - bh)
       let by1 := if m.topbar then wy0 else wy0 + wh1
       let wy1 := if m.topbar then wy0 + bh else wy0
       { m with wy := wy1, wh := wh1, barY := by1 }
@@ -200,11 +200,11 @@ def configure (c : Client) : DwmM Unit := do
 
 def readSizeHints (dpy : X11.Display) (win : X11.Window) (c : Client) : IO Client := do
   let sh ← X11.getWMNormalHints dpy win
-  let basew :=
+  let basew := Util.maxInt 0 <|
     if (sh.flags &&& X11.PBaseSize) != 0 then sh.basew
     else if (sh.flags &&& X11.PMinSize) != 0 then sh.minw
     else 0
-  let baseh :=
+  let baseh := Util.maxInt 0 <|
     if (sh.flags &&& X11.PBaseSize) != 0 then sh.baseh
     else if (sh.flags &&& X11.PMinSize) != 0 then sh.minh
     else 0
@@ -212,21 +212,21 @@ def readSizeHints (dpy : X11.Display) (win : X11.Window) (c : Client) : IO Clien
   let inch := if (sh.flags &&& X11.PResizeInc) != 0 then sh.inch else 0
   let maxw := if (sh.flags &&& X11.PMaxSize) != 0 then sh.maxw else 0
   let maxh := if (sh.flags &&& X11.PMaxSize) != 0 then sh.maxh else 0
-  let minw :=
+  let minw := Util.maxInt 0 <|
     if (sh.flags &&& X11.PMinSize) != 0 then sh.minw
     else if (sh.flags &&& X11.PBaseSize) != 0 then sh.basew
     else 0
-  let minh :=
+  let minh := Util.maxInt 0 <|
     if (sh.flags &&& X11.PMinSize) != 0 then sh.minh
     else if (sh.flags &&& X11.PBaseSize) != 0 then sh.baseh
     else 0
   let (mina, maxa) :=
     if (sh.flags &&& X11.PAspect) != 0 then
-      let ma := if sh.minAspectX != 0 then Float.ofInt sh.minAspectY / Float.ofInt sh.minAspectX else 0.0
-      let xa := if sh.maxAspectY != 0 then Float.ofInt sh.maxAspectX / Float.ofInt sh.maxAspectY else 0.0
+      let ma := if sh.minAspectX > 0 && sh.minAspectY > 0 then Float.ofInt sh.minAspectY / Float.ofInt sh.minAspectX else 0.0
+      let xa := if sh.maxAspectX > 0 && sh.maxAspectY > 0 then Float.ofInt sh.maxAspectX / Float.ofInt sh.maxAspectY else 0.0
       (ma, xa)
     else (0.0, 0.0)
-  let isfixed := maxw != 0 && maxh != 0 && maxw == minw && maxh == minh
+  let isfixed := maxw > 0 && maxh > 0 && maxw == minw && maxh == minh
   return {
     c with
     basew, baseh, incw, inch, maxw, maxh, minw, minh, mina, maxa, isfixed
@@ -277,7 +277,18 @@ def resizeClient (win : X11.Window) (x y w h : Int) (preserveOld : Bool := false
 
 def resize (win : X11.Window) (x y w h : Int) (interact : Bool) : DwmM Unit := do
   let (changed, nx, ny, nw, nh) ← applySizeHints win x y w h interact
-  if changed then
+  let needResize ←
+    if changed then pure true
+    else do
+      let st ← get
+      match st.clients[win]?, st.clients[win]?.bind (fun c => st.mons[c.mon]?) with
+      | some c, some m =>
+        let bwInit := effectiveBorderWidth c
+        let isSingleTiled := nextTiled m m.clients st.clients == [win]
+        let (rw, rh, _) := Pure.computeNoBorder isSingleTiled m.curLayout c.isfullscreen c.isfloating nw nh bwInit
+        pure (rw != c.w || rh != c.h)
+      | _, _ => pure false
+  if needResize then
     resizeClient win nx ny nw nh
 
 def drawBar (monId : MonId) : DwmM Unit := do
@@ -950,6 +961,10 @@ def updateSystray : DwmM Unit := do
   X11.fillRectangle st.dpy trayWin st.drw.gc 0 0 finalW.toNat.toUInt32 st.bh.toNat.toUInt32
   X11.sync st.dpy false
 
+private def syncSystrayAfterMonSwitch : DwmM Unit := do
+  if Config.showsystray && Config.systraypinning == 0 then
+    updateSystray
+
 def updateStatus : DwmM Unit := do
   let st ← get
   let text ←
@@ -1142,7 +1157,7 @@ partial def runAction (act : Action) (tagArg? : Option UInt32 := none) : DwmM Un
       if delta == 0.0 then Config.mfact
       else if delta < 1.0 then delta + m.mfact
       else delta - 1.0
-    if f < 0.05 || f > 0.95 then return
+    if !f.isFinite || f < 0.05 || f > 0.95 then return
     let mut pt := m.pertag
     let curTs := m.curTagset
     for i in [0:Config.tags.size] do
@@ -1292,6 +1307,7 @@ partial def runAction (act : Action) (tagArg? : Option UInt32 := none) : DwmM Un
       unfocus m.sel false
     modify fun s => { s with selmon := target }
     focus none
+    syncSystrayAfterMonSwitch
   | .tagMon dir =>
     if st.mons.size <= 1 then return
     let some m := st.mons[st.selmon]? | return
@@ -1318,7 +1334,7 @@ partial def runAction (act : Action) (tagArg? : Option UInt32 := none) : DwmM Un
       | .buttonRelease _ _ _ _ _ => break
       | .configureRequest .. | .expose .. | .mapRequest .. => handleEvent ev
       | .motionNotify _ mx my _ _ t =>
-        if (t - lastTime) <= (1000 / Config.refreshrate) then continue
+        if Pure.shouldThrottleMotion lastTime t Config.refreshrate then continue
         lastTime := t
         let stNow ← get
         let some c := stNow.clients[selWin]? | break
@@ -1349,6 +1365,7 @@ partial def runAction (act : Action) (tagArg? : Option UInt32 := none) : DwmM Un
           unfocus oldSm.sel false
         modify fun s => { s with selmon := targetMon }
         focus none
+        syncSystrayAfterMonSwitch
   | .resizeMouse =>
     let some m := st.mons[st.selmon]? | return
     let some selWin := m.sel | return
@@ -1369,7 +1386,7 @@ partial def runAction (act : Action) (tagArg? : Option UInt32 := none) : DwmM Un
       | .buttonRelease _ _ _ _ _ => break
       | .configureRequest .. | .expose .. | .mapRequest .. => handleEvent ev
       | .motionNotify _ mx my _ _ t =>
-        if (t - lastTime) <= (1000 / Config.refreshrate) then continue
+        if Pure.shouldThrottleMotion lastTime t Config.refreshrate then continue
         lastTime := t
         let stNow ← get
         let some c := stNow.clients[selWin]? | break
@@ -1401,6 +1418,7 @@ partial def runAction (act : Action) (tagArg? : Option UInt32 := none) : DwmM Un
           unfocus oldSm.sel false
         modify fun s => { s with selmon := targetMon }
         focus none
+        syncSystrayAfterMonSwitch
   | .quit =>
     modify fun s => { s with running := false }
 
@@ -1414,6 +1432,7 @@ partial def handleEvent (ev : X11.XEvent) : DwmM Unit := do
         unfocus sm.sel true
       modify fun s => { s with selmon := monId }
       focus none
+      syncSystrayAfterMonSwitch
     let st ← get
     let some m := st.mons[st.selmon]? | return
     let mut click := ClickTarget.rootWin
@@ -1463,12 +1482,16 @@ partial def handleEvent (ev : X11.XEvent) : DwmM Unit := do
           Pure.cleanMask nl b.mask == cleanState then
         let argOpt := if click == .tagBar then some tagMaskArg else none
         runAction b.action argOpt
-  | .clientMessage win msgType _ d0 d1 d2 _ _ =>
+  | .clientMessage win msgType fmt d0 d1 d2 _ _ =>
+    if fmt != 32 then return
     if Config.showsystray && st.systrayWin == some win && msgType == st.netatoms.systemTrayOP then
       if d1 == X11.SYSTEM_TRAY_REQUEST_DOCK then
         if d2 == X11.noneWin then return
         if (← winToSystrayIcon d2).isSome then return
         let some trayWin := st.systrayWin | return
+        if d2 == trayWin || d2 == st.root || d2 == st.wmcheckwin ||
+            st.clients.contains d2 || st.mons.any (·.barwin == d2) then
+          return
         let trayMon := (← systrayToMon none).getD st.selmon
         let wa? ← X11.getWindowAttributes st.dpy d2
         let (ww, wh, wbw) := match wa? with
@@ -1505,11 +1528,13 @@ partial def handleEvent (ev : X11.XEvent) : DwmM Unit := do
         setUrgent win true
   | .configureNotify win _ _ w h =>
     if win == st.root then
-      let dirty := st.sw != w || st.sh != h
-      modify fun s => { s with sw := w, sh := h }
+      let sw' := Util.maxInt 1 w
+      let sh' := Util.maxInt 1 h
+      let dirty := st.sw != sw' || st.sh != sh'
+      modify fun s => { s with sw := sw', sh := sh' }
       let geomChanged ← updateGeom
       if geomChanged || dirty then
-        Drw.resize st.drw w st.bh
+        Drw.resize st.drw sw' st.bh
         updateBars
         let st2 ← get
         for mid in [0:st2.mons.size] do
@@ -1525,7 +1550,10 @@ partial def handleEvent (ev : X11.XEvent) : DwmM Unit := do
   | .configureRequest win mask x y w h bw above detail =>
     if let some c ← winToClient win then
       if (mask &&& X11.CWBorderWidth) != 0 then
-        modifyClient win fun cl => { cl with bw := Util.maxInt 0 bw }
+        if c.isfullscreen then
+          configure c
+        else
+          modifyClient win fun cl => { cl with bw := Util.maxInt 0 bw }
       else
         let some m ← getMon? c.mon | return
         if !c.isfullscreen && (c.isfloating || !m.curLayout.hasArrange) then
@@ -1576,12 +1604,15 @@ partial def handleEvent (ev : X11.XEvent) : DwmM Unit := do
     let c? ← winToClient win
     let monId ← match c? with | some c => pure c.mon | none => winToMon win
     let selWin := (← getSelMon?).bind (·.sel)
-    if monId != st.selmon then
+    let switchedMon := monId != st.selmon
+    if switchedMon then
       unfocus selWin true
       modify fun s => { s with selmon := monId }
     else if c?.isNone || selWin == some win then
       return
     focus (if c?.isSome then some win else none)
+    if switchedMon then
+      syncSystrayAfterMonSwitch
   | .expose win count =>
     if count == 0 then
       let monId ← winToMon win
@@ -1600,7 +1631,7 @@ partial def handleEvent (ev : X11.XEvent) : DwmM Unit := do
         runAction kb.action
   | .mappingNotify win req firstCode count =>
     X11.refreshKeyboardMapping st.dpy win req.toNat.toUInt32 firstCode.toNat.toUInt32 count.toNat.toUInt32
-    if req == X11.MappingKeyboard then
+    if req == X11.MappingKeyboard || req == X11.MappingModifier then
       grabKeys
   | .mapRequest win =>
     if let some ic ← winToSystrayIcon win then
@@ -1623,6 +1654,7 @@ partial def handleEvent (ev : X11.XEvent) : DwmM Unit := do
           unfocus sm.sel true
         modify fun s => { s with selmon := monId }
         focus none
+        syncSystrayAfterMonSwitch
     modify fun s => { s with lastMotionMon := some monId }
   | .propertyNotify win atom propState =>
     if let some ic ← winToSystrayIcon win then
@@ -1642,10 +1674,14 @@ partial def handleEvent (ev : X11.XEvent) : DwmM Unit := do
       return
     else if let some c ← winToClient win then
       if atom == X11.XA_WM_TRANSIENT_FOR then
-        if !c.isfloating then
+        if !c.isfloating && !c.isfullscreen then
           if let some trans ← X11.getTransientForHint st.dpy win then
             if (← winToClient trans).isSome then
               modifyClient win fun cl => { cl with isfloating := true }
+              if let some c' ← getClient? win then
+                let (_, nx, ny, nw, nh) ← applySizeHints win c'.x c'.y c'.w c'.h false
+                resizeClient win nx ny nw nh
+              X11.raiseWindow st.dpy win
               arrange (some c.mon)
       else if atom == X11.XA_WM_NORMAL_HINTS then
         modifyClient win fun cl => { cl with hintsvalid := false }
@@ -1658,7 +1694,14 @@ partial def handleEvent (ev : X11.XEvent) : DwmM Unit := do
           if cm.sel == some win then
             drawBar c.mon
       if atom == st.netatoms.wmWindowType then
+        let wasFloat := c.isfloating
         updateWindowType win
+        if let some c' ← getClient? win then
+          if !wasFloat && c'.isfloating && !c'.isfullscreen then
+            let (_, nx, ny, nw, nh) ← applySizeHints win c'.x c'.y c'.w c'.h false
+            resizeClient win nx ny nw nh
+            X11.raiseWindow st.dpy win
+            arrange (some c'.mon)
   | .resizeRequest win w h =>
     if (← winToSystrayIcon win).isSome then
       updateSystrayIconGeom win w h
@@ -1774,8 +1817,8 @@ def dwmMain (args : List String) : IO UInt32 := do
 
   X11.setupSigchld
 
-  let sw := (← X11.displayWidth dpy screen).toInt
-  let sh := (← X11.displayHeight dpy screen).toInt
+  let sw := Util.maxInt 1 (← X11.displayWidth dpy screen).toInt
+  let sh := Util.maxInt 1 (← X11.displayHeight dpy screen).toInt
   let drw ← Drw.create dpy screen root sw sh
   let fonts ← Drw.fontsetCreate drw Config.fonts
   let some firstFont := fonts[0]?

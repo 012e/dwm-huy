@@ -540,12 +540,15 @@ def run_x11_assertions(
         time.sleep(0.1)
         assert get_prop_ulongs(dpy, root, net_active_window) == [w_gimp], "lockfullscreen failed"
 
-        # ConfigureRequest on fullscreen window must be rejected (stays fullscreen)
+        # ConfigureRequest on fullscreen window must be rejected (stays fullscreen, including CWBorderWidth)
         fs_w = get_win_attrs(dpy, w_gimp).width
         libX11.XMoveResizeWindow(dpy, w_gimp, 10, 10, 300, 300)
+        libX11.XSetWindowBorderWidth.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_uint]
+        libX11.XSetWindowBorderWidth(dpy, w_gimp, 4)
         libX11.XSync(dpy, 0)
         time.sleep(0.08)
         assert get_win_attrs(dpy, w_gimp).width == fs_w, "fullscreen ConfigureRequest must not resize window"
+        assert get_win_attrs(dpy, w_gimp).border_width == 0, "fullscreen ConfigureRequest must not change border width"
 
         # _NET_WM_STATE_TOGGLE (2) exits fullscreen and restores 500x500 bw=5
         ev.data.l[0] = 2
@@ -656,7 +659,16 @@ def run_x11_assertions(
         a_inc = get_win_attrs(dpy, w_inc)
         assert (a_inc.width - 4) % 10 == 0 and (a_inc.height - 4) % 20 == 0, f"Resize increments not respected: {a_inc.width}x{a_inc.height}"
 
-        for w_tmp in (w_inc, w_dyn, w_nf, w_tr, w_fix, w_dlg):
+        # Dynamically setting _NET_WM_WINDOW_TYPE = DIALOG on a tiled window floats & arranges it immediately
+        w_dyndlg = libX11.XCreateSimpleWindow(dpy, root, 40, 40, 180, 120, 0, 0, 0)
+        libX11.XMapWindow(dpy, w_dyndlg)
+        libX11.XSync(dpy, 0)
+        wait_until(lambda: get_prop_ulongs(dpy, root, net_active_window) == [w_dyndlg], "w_dyndlg active")
+        libX11.XChangeProperty(dpy, w_dyndlg, net_wm_window_type, xa_atom, 32, 0, dlg_arr, 1)
+        libX11.XSync(dpy, 0)
+        wait_until(lambda: get_win_attrs(dpy, w_dyndlg).border_width == 1, "dynamic DIALOG type floated window with border")
+
+        for w_tmp in (w_dyndlg, w_inc, w_dyn, w_nf, w_tr, w_fix, w_dlg):
             libX11.XDestroyWindow(dpy, w_tmp)
         libX11.XSync(dpy, 0)
         print("8. Dialogs, fixed-size, transients (static/None/dynamic), incw/inch, WM_HINTS urgency/neverfocus, and _NET_WM_NAME verified")
@@ -797,6 +809,19 @@ def run_x11_assertions(
         a_tray = get_win_attrs(dpy, tray_icon)
         a_tray_win = get_win_attrs(dpy, tray_owner)
         assert a_tray_win.width == a_tray.width + 4, f"Duplicate dock inflated tray width: {a_tray_win.width}"
+
+        # Malformed dock requests (self-reparent, root, managed client, non-32 format) must be safely ignored
+        for bad_target in (tray_owner, root, w1):
+            dock_tray_icon(bad_target)
+        ev_bad_fmt = XClientMessageEvent()
+        ev_bad_fmt.type = 33
+        ev_bad_fmt.window = tray_owner
+        ev_bad_fmt.message_type = net_system_tray_opcode
+        ev_bad_fmt.format = 8
+        libX11.XSendEvent(dpy, tray_owner, 0, 0, ctypes.byref(ev_bad_fmt))
+        libX11.XSync(dpy, 0)
+        time.sleep(0.05)
+        assert get_win_attrs(dpy, tray_owner).width == a_tray.width + 4, "Malformed dock requests must not alter tray"
 
         # Unmap via _XEMBED_INFO [0, 0] collapses tray width and unmaps icon; remap restores it
         xembed_unmap = (ctypes.c_ulong * 2)(0, 0)
