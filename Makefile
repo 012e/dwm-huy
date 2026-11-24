@@ -1,4 +1,4 @@
-# dwm - dynamic window manager (Lean 4 port)
+# dwm - dynamic window manager (Rust port)
 # See LICENSE file for copyright and license details.
 
 VERSION = 6.8
@@ -6,40 +6,44 @@ PREFIX = /usr/local
 MANPREFIX = ${PREFIX}/share/man
 
 USER_HOME := $(if $(SUDO_USER),$(shell getent passwd $(SUDO_USER) | cut -d: -f6),$(HOME))
-LAKE ?= $(shell command -v lake 2>/dev/null || echo $(USER_HOME)/.elan/bin/lake)
-RUN_LAKE = $(if $(SUDO_USER),sudo -u $(SUDO_USER) env HOME="$(USER_HOME)" PATH="$(USER_HOME)/.elan/bin:$$PATH" "$(LAKE)","$(LAKE)")
+CARGO ?= $(shell command -v cargo 2>/dev/null || echo $(USER_HOME)/.cargo/bin/cargo)
+RUN_CARGO = $(if $(SUDO_USER),sudo -u $(SUDO_USER) env HOME="$(USER_HOME)" PATH="$(USER_HOME)/.cargo/bin:$$PATH" "$(CARGO)","$(CARGO)")
 
-all: dwm
+all: dwm dwmbar
 
 dwm:
-	$(RUN_LAKE) build dwm
-	cp -f .lake/build/bin/dwm $@
+	$(RUN_CARGO) build --release --bin dwm
+	cp -f target/release/dwm $@
+
+dwmbar:
+	$(RUN_CARGO) build --release --bin dwmbar
+	cp -f target/release/dwmbar $@
 
 transient:
-	$(RUN_LAKE) build transient
-	cp -f .lake/build/bin/transient $@
+	$(RUN_CARGO) build --release --bin transient
+	cp -f target/release/transient $@
 
 test:
-	$(RUN_LAKE) test
+	$(RUN_CARGO) test
 
 e2e:
-	$(RUN_LAKE) run e2e
+	python3 scripts/e2e.py
 
 spawn:
-	$(RUN_LAKE) run spawn
+	python3 scripts/spawn.py
 
 clean:
-	$(RUN_LAKE) clean
-	rm -f dwm transient
+	$(RUN_CARGO) clean
+	rm -f dwm dwmbar transient
 
 install: all
 	mkdir -p ${DESTDIR}${PREFIX}/bin
-	cp -f dwm ${DESTDIR}${PREFIX}/bin
-	chmod 755 ${DESTDIR}${PREFIX}/bin/dwm
+	cp -f dwm dwmbar ${DESTDIR}${PREFIX}/bin
+	chmod 755 ${DESTDIR}${PREFIX}/bin/dwm ${DESTDIR}${PREFIX}/bin/dwmbar
 	mkdir -p ${DESTDIR}${MANPREFIX}/man1
 	sed "s/VERSION/${VERSION}/g" < dwm.1 > ${DESTDIR}${MANPREFIX}/man1/dwm.1
 	chmod 644 ${DESTDIR}${MANPREFIX}/man1/dwm.1
-	rm -f dwm
+	rm -f dwm dwmbar
 	if [ -z "${DESTDIR}" ]; then \
 		$(if $(SUDO_USER),sudo -u $(SUDO_USER) )mkdir -p "$(USER_HOME)/.local/share" && \
 		$(if $(SUDO_USER),sudo -u $(SUDO_USER) )rm -f "$(USER_HOME)/.local/share/dwm" && \
@@ -48,9 +52,10 @@ install: all
 
 uninstall:
 	rm -f ${DESTDIR}${PREFIX}/bin/dwm\
+		${DESTDIR}${PREFIX}/bin/dwmbar\
 		${DESTDIR}${MANPREFIX}/man1/dwm.1
 	if [ -z "${DESTDIR}" ] && [ -L "$(USER_HOME)/.local/share/dwm" ]; then \
 		rm -f "$(USER_HOME)/.local/share/dwm"; \
 	fi
 
-.PHONY: all dwm transient test e2e spawn clean install uninstall
+.PHONY: all dwm dwmbar transient test e2e spawn clean install uninstall

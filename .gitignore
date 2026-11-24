@@ -1,7 +1,8 @@
 *.rej
 *.orig
 *.o
-.lake/
+/target/
 __pycache__/
 dwm
+dwmbar
 transient

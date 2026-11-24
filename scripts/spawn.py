@@ -15,17 +15,17 @@ import time
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def resolve_lake() -> str:
-    env_lake = os.environ.get("LAKE")
-    if env_lake:
-        return env_lake
-    found = shutil.which("lake")
+def resolve_cargo() -> str:
+    env_cargo = os.environ.get("CARGO")
+    if env_cargo:
+        return env_cargo
+    found = shutil.which("cargo")
     if found:
         return found
-    candidate = Path.home() / ".elan" / "bin" / "lake"
+    candidate = Path.home() / ".cargo" / "bin" / "cargo"
     if candidate.exists():
         return str(candidate)
-    raise FileNotFoundError(f"Could not find 'lake' on PATH or at {candidate}.")
+    raise FileNotFoundError(f"Could not find 'cargo' on PATH or at {candidate}.")
 
 
 def pick_free_display(start: int = 2, end: int = 50) -> str:
@@ -87,10 +87,10 @@ def terminate_procs(procs: list[subprocess.Popen]) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Spawn an interactive nested dwm-lean session inside Xephyr.")
+    parser = argparse.ArgumentParser(description="Spawn an interactive nested dwm-rust session inside Xephyr.")
     parser.add_argument("--screen", default="1280x720", help="Xephyr window size (default: 1280x720)")
     parser.add_argument("--display", default="", help="Nested X11 display (default: auto-select free :2..:50)")
-    parser.add_argument("--no-build", action="store_true", help="Skip running `lake build dwm`")
+    parser.add_argument("--no-build", action="store_true", help="Skip running `cargo build --release --bin dwm`")
     parser.add_argument("--with-autostart", action="store_true", help="Use real HOME/XDG_DATA_HOME so autostart runs")
     parser.add_argument("--no-clients", action="store_true", help="Do not launch a sample client inside Xephyr")
     parser.add_argument("--client", default="", help="Client command to launch inside Xephyr (default: xterm or xclock)")
@@ -107,7 +107,7 @@ def main() -> int:
         return 1
 
     display = args.display or pick_free_display(2, 50)
-    dwm_bin = REPO_ROOT / ".lake" / "build" / "bin" / "dwm"
+    dwm_bin = REPO_ROOT / "target" / "release" / "dwm"
 
     client_cmd: list[str] | None = None
     if not args.no_clients:
@@ -123,7 +123,7 @@ def main() -> int:
 
     if args.dry_run:
         if not args.no_build:
-            print("+", resolve_lake(), "build", "dwm")
+            print("+", resolve_cargo(), "build", "--release", "--bin", "dwm")
         print("+", " ".join(xephyr_cmd))
         print("+", f"DISPLAY={display}", " ".join(dwm_cmd))
         if client_cmd:
@@ -131,8 +131,8 @@ def main() -> int:
         return 0
 
     if not args.no_build:
-        lake = resolve_lake()
-        subprocess.run([lake, "build", "dwm"], check=True, cwd=REPO_ROOT)
+        cargo = resolve_cargo()
+        subprocess.run([cargo, "build", "--release", "--bin", "dwm"], check=True, cwd=REPO_ROOT)
 
     if not dwm_bin.exists():
         print(f"Error: {dwm_bin} not found.", file=sys.stderr)
@@ -160,24 +160,25 @@ def main() -> int:
             data_dir.mkdir(parents=True)
             dwm_env["HOME"] = str(home_dir)
             dwm_env["XDG_DATA_HOME"] = str(data_dir)
+            dwm_env["DWM_NO_AUTOSTART"] = "1"
 
         dwm_proc = subprocess.Popen(dwm_cmd, env=dwm_env)
         procs.append(dwm_proc)
 
         time.sleep(0.4)
-        set_root_status(display, f"dwm-lean [{display}] | Super+Shift+Return: term | Super+t/m: tile/monocle")
+        set_root_status(display, f"dwm-rust [{display}] | Super+Shift+Return: term | Super+t/m: tile/monocle")
 
         if client_cmd:
             client_env = os.environ.copy()
             client_env["DISPLAY"] = display
             procs.append(subprocess.Popen(client_cmd, env=client_env))
 
-        print(f"Spawned nested dwm-lean session on DISPLAY={display} ({args.screen}). Close Xephyr or press Ctrl+C to exit.")
+        print(f"Spawned nested dwm-rust session on DISPLAY={display} ({args.screen}). Close Xephyr or press Ctrl+C to exit.")
         while xephyr_proc.poll() is None and dwm_proc.poll() is None:
             time.sleep(0.2)
         return dwm_proc.returncode or 0
     except KeyboardInterrupt:
-        print("\nStopping nested dwm-lean session...")
+        print("\nStopping nested dwm-rust session...")
         return 0
     finally:
         signal.signal(signal.SIGINT, old_sigint)

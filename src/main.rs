@@ -1,0 +1,48 @@
+//! `dwm` binary entrypoint.
+
+use std::process::ExitCode;
+
+use dwm::config::Config;
+use dwm::util;
+use dwm::wm::WindowManager;
+use dwm::x11::xlib_backend::XlibBackend;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [flag] if flag == "-v" => {
+            eprintln!("dwm-{}", util::VERSION);
+            return ExitCode::from(1);
+        }
+        [] => {}
+        _ => {
+            eprintln!("usage: dwm [-v]");
+            return ExitCode::from(1);
+        }
+    }
+
+    let loc_ok = util::set_locale_ctype();
+    let x_sup = XlibBackend::supports_locale();
+    if !loc_ok || !x_sup {
+        eprintln!("warning: no locale support");
+    }
+
+    let cfg = Config::default();
+    let backend = match XlibBackend::connect(None, &cfg, true) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    util::setup_sigchld();
+
+    let mut wm = WindowManager::new(backend, cfg);
+    wm.scan();
+    wm.run_autostart();
+    wm.run_loop();
+    wm.cleanup();
+
+    ExitCode::SUCCESS
+}

@@ -1,23 +1,24 @@
-dwm - dynamic window manager (Lean 4 port)
-==========================================
+dwm - dynamic window manager (Rust port)
+========================================
 dwm is an extremely fast, small, and dynamic window manager for X,
-ported to Lean 4 (`leanprover/lean4:v4.36.0`) with a minimal X11/Xft/Xinerama C FFI shim.
+ported entirely to idiomatic Rust using Xlib, Xft, Fontconfig, and Xinerama.
 
 
 Requirements
 ------------
-- Lean 4 (`v4.36.0`, via `elan` / `lake`)
+- Rust toolchain (`cargo` / `rustc`, edition 2024)
+- `pkg-config`
 - Xlib, Xinerama, Xft, Fontconfig, and FreeType development headers/libraries
 
 
 Building & Testing
 ------------------
-    lake build
-    lake test
-    lake run e2e        # automated headless X11 integration tests
-    lake run spawn      # interactive nested Xephyr session
-    lake run install    # build and install dwm, man page, and autostart symlink
-    lake run uninstall  # remove installed dwm, man page, and autostart symlink
+    cargo build --release
+    cargo test
+    python3 scripts/e2e.py        # automated headless X11 + live Xft/Drw integration tests
+    python3 scripts/spawn.py      # interactive nested Xephyr session
+    python3 scripts/install.py    # build and install dwm, man page, and autostart symlink
+    python3 scripts/install.py --uninstall
 
 Or via `make`:
 
@@ -30,4 +31,7 @@ Or via `make`:
 
 Configuration
 -------------
-Configuration of dwm is done by editing `Dwm/Config.lean` and rebuilding.
+Configuration of dwm (keybinds, rules, appearance, bar, and built-in Rust autostart)
+is done by editing `src/config.rs`, `src/bar.rs`, and `src/autostart.rs` and rebuilding.
+Set `DWM_NO_AUTOSTART=1` to disable autostart in nested/test sessions, or run
+`dwmbar --once --stdout` to inspect status bar output directly.

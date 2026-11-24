@@ -14,17 +14,17 @@ import time
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def resolve_lake() -> str:
-    env_lake = os.environ.get("LAKE")
-    if env_lake:
-        return env_lake
-    found = shutil.which("lake")
+def resolve_cargo() -> str:
+    env_cargo = os.environ.get("CARGO")
+    if env_cargo:
+        return env_cargo
+    found = shutil.which("cargo")
     if found:
         return found
-    candidate = Path.home() / ".elan" / "bin" / "lake"
+    candidate = Path.home() / ".cargo" / "bin" / "cargo"
     if candidate.exists():
         return str(candidate)
-    raise FileNotFoundError(f"Could not find 'lake' on PATH or at {candidate}.")
+    raise FileNotFoundError(f"Could not find 'cargo' on PATH or at {candidate}.")
 
 
 def pick_free_display(start: int = 99, end: int = 120) -> str:
@@ -931,18 +931,19 @@ def terminate_procs(procs: list[subprocess.Popen]) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run headless X11 end-to-end tests for dwm-lean.")
-    parser.add_argument("--no-build", action="store_true", help="Skip running `lake build dwm dwm-test`")
+    parser = argparse.ArgumentParser(description="Run headless X11 end-to-end tests for dwm-rust.")
+    parser.add_argument("--no-build", action="store_true", help="Skip running `cargo build --release --bin dwm`")
     parser.add_argument("--display", default="", help="X11 display to use (default: auto-select free :99..:120)")
     parser.add_argument("--verbose", action="store_true", help="Print server logs even on success")
     args = parser.parse_args()
 
+    cargo = resolve_cargo()
     if not args.no_build:
-        lake = resolve_lake()
-        subprocess.run([lake, "build", "dwm", "dwm-test"], check=True, cwd=REPO_ROOT)
+        subprocess.run([cargo, "build", "--release", "--bin", "dwm", "--bin", "dwmbar"], check=True, cwd=REPO_ROOT)
+        subprocess.run([cargo, "test", "--test", "live_x11", "--no-run"], check=True, cwd=REPO_ROOT)
 
-    dwm_bin = REPO_ROOT / ".lake" / "build" / "bin" / "dwm"
-    test_bin = REPO_ROOT / ".lake" / "build" / "bin" / "dwm-test"
+    dwm_bin = REPO_ROOT / "target" / "release" / "dwm"
+    dwmbar_bin = REPO_ROOT / "target" / "release" / "dwmbar"
     if not dwm_bin.exists():
         print(f"Error: {dwm_bin} does not exist. Build first or omit --no-build.", file=sys.stderr)
         return 1
@@ -1055,11 +1056,23 @@ def main() -> int:
 
             wait_for_x11_display(display, timeout=5.0)
 
-            # 0. Run direct Lean X11/Drw/FFI integration tests before launching dwm
-            if test_bin.exists():
-                ffi_env = os.environ.copy()
-                ffi_env["DISPLAY"] = display
-                subprocess.run([str(test_bin), "--x11"], env=ffi_env, check=True)
+            # 0. Run direct Rust X11/Drw/FFI integration tests before launching dwm
+            ffi_env = os.environ.copy()
+            ffi_env["DISPLAY"] = display
+            subprocess.run(
+                [cargo, "test", "--test", "live_x11", "--", "--ignored", "--nocapture"],
+                env=ffi_env,
+                cwd=REPO_ROOT,
+                check=True,
+            )
+
+            # 0b. Verify Rust dwmbar binary (--once --stdout and live X11 root update)
+            if dwmbar_bin.exists():
+                r_bar = subprocess.run([str(dwmbar_bin), "--once", "--stdout"], capture_output=True, text=True, check=True)
+                out = r_bar.stdout.strip()
+                assert out.startswith("| ") and out.endswith(" |") and out.count("|") == 5, f"Unexpected dwmbar output: {out!r}"
+                subprocess.run([str(dwmbar_bin), "--once"], env={**os.environ, "DISPLAY": display}, check=True)
+                print(f"0b. Rust dwmbar --once verified: {out}")
 
             # Pre-create windows BEFORE launching dwm to exercise scan()
             libX11, _, _, _, XSetWindowAttributes, _, _, _, _, _ = load_x11_and_xtest()
