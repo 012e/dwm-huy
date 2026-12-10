@@ -44,7 +44,11 @@ fn normalized_args() -> Vec<std::ffi::OsString> {
 
 lazy_static::lazy_static! {
     static ref YAML: Yaml = {
-        let rendered = include_str!("cli_base.yml").replace("$VERSION", env!("CARGO_PKG_VERSION"));
+        // Normalize CRLF: Windows checkouts (e.g. CI with core.autocrlf=true)
+        // embed `\r\n`, which makes yaml-rust 0.3 panic in its scanner.
+        let rendered = include_str!("cli_base.yml")
+            .replace("\r\n", "\n")
+            .replace("$VERSION", env!("CARGO_PKG_VERSION"));
         clap::YamlLoader::load_from_str(&rendered)
             .expect("failed to load YAML file")
             .pop()
