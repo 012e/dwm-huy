@@ -12,6 +12,8 @@ use regex::{Regex, RegexBuilder};
 use crate::config::ConfigDefault;
 use crate::config::DefaultWidth;
 use crate::config::Schemes::*;
+use crate::frecency;
+use std::path::PathBuf;
 
 impl Drw {
     /**
@@ -39,6 +41,7 @@ impl Drw {
      * Returns - true if program should exit
      */
     pub fn dispose(&mut self, output: String, recommendation: bool) -> CompResult<bool> {
+        let _ = self.frecency.record_and_save(&output, frecency::now_secs());
         println!("{}", output);
         Ok(recommendation)
     }
@@ -61,30 +64,15 @@ impl Drw {
      * Returns - Vector of items to be drawn
      */
     pub fn gen_matches(&mut self) -> CompResult<Vec<Item>> {
-        let re = RegexBuilder::new(&regex::escape(&self.input))
-            .case_insensitive(!self.config.case_sensitive)
-            .build()
-            .map_err(|_| Die::Stderr("Could not build regex".to_owned()))?;
-        let mut exact: Vec<Item> = Vec::new();
-        let mut prefix: Vec<Item> = Vec::new();
-        let mut substring: Vec<Item> = Vec::new();
-        for item in self.get_items() {
-            match item.matches(&re) {
-                MatchCode::Exact => exact.push(item.clone()),
-                MatchCode::Prefix => prefix.push(item.clone()),
-                MatchCode::Substring => substring.push(item.clone()),
-                MatchCode::None => {}
-            }
-        }
-        exact.reserve(prefix.len() + substring.len());
-        for item in prefix {
-            // extend is broken for pointers
-            exact.push(item);
-        }
-        for item in substring {
-            exact.push(item);
-        }
-        Ok(exact)
+        let items = &self.items.as_ref().unwrap().data;
+        let now = frecency::now_secs();
+        Ok(self.matcher.rank_items(
+            items,
+            &self.input,
+            self.config.case_sensitive,
+            &self.frecency,
+            now,
+        ))
     }
 }
 
@@ -139,5 +127,11 @@ impl ConfigDefault {
     }
     pub fn render_default_width() -> DefaultWidth {
         DefaultWidth::Items
+    }
+    pub fn history_file() -> Option<PathBuf> {
+        None
+    }
+    pub fn history_enabled() -> bool {
+        true
     }
 }

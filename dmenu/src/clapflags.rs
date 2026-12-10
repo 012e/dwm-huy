@@ -1,6 +1,7 @@
 use clap::{App, ArgMatches};
 use itertools::Itertools;
 use regex::RegexBuilder;
+use std::path::PathBuf;
 use yaml_rust::yaml::Yaml;
 
 use crate::config::{Clrs::*, Config, DefaultWidth, Schemes::*};
@@ -180,6 +181,16 @@ pub fn validate(config: &mut Config) -> CompResult<()> {
     // nostdin
     if CLAP_FLAGS.occurrences_of("nostdin") == 1 {
         config.nostdin = true;
+    }
+
+    // history
+    if let Some(history) = CLAP_FLAGS.value_of("history") {
+        config.history_file = Some(PathBuf::from(history));
+    }
+
+    // no_history
+    if CLAP_FLAGS.occurrences_of("no_history") >= 1 {
+        config.history_enabled = false;
     }
 
     // render_minheight

@@ -114,3 +114,12 @@ args:
   - nostdin:
       help: Do not read from stdin. Probably not useful unless compiled with plugins
       long: nostdin
+  - history:
+      help: Path to frecency history file (defaults to $XDG_CACHE_HOME/dmenu/frecency)
+      short: H
+      long: history
+      takes_value: true
+      value_name: FILE
+  - no_history:
+      help: Disable reading and writing frecency history
+      long: no-history

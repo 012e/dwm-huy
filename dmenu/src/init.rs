@@ -9,8 +9,10 @@ use x11::xlib::{
 use crate::config::{Config, Schemes::*};
 use crate::drw::Drw;
 use crate::fnt::*;
+use crate::frecency::FrecencyDb;
 use crate::globals::*;
 use crate::item::Items;
+use crate::matcher::FuzzyMatcher;
 use crate::result::*;
 use crate::util::*;
 
@@ -33,6 +35,11 @@ impl Drw {
             );
             let gc = XCreateGC(dpy, root, 0, ptr::null_mut());
             XSetLineAttributes(dpy, gc, 1, LineSolid, CapButt, JoinMiter);
+            let frecency = if config.history_enabled {
+                FrecencyDb::load(config.history_file.clone())
+            } else {
+                FrecencyDb::disabled()
+            };
             let mut ret = Self {
                 wa,
                 dpy,
@@ -48,6 +55,8 @@ impl Drw {
                 h: 0,
                 input: "".to_string(),
                 items: None,
+                matcher: FuzzyMatcher::new(),
+                frecency,
             };
 
             ret.fontset_create()?;

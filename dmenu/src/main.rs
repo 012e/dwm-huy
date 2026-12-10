@@ -3,9 +3,11 @@ mod clapflags;
 mod config;
 mod drw;
 mod fnt;
+mod frecency;
 mod globals;
 mod init;
 mod item;
+mod matcher;
 mod plugin_entry;
 mod result;
 mod run;
@@ -66,7 +68,12 @@ fn try_main() -> CompResult<()> {
         let mut drw = Drw::new(dpy, screen, root, wa.assume_init(), pseudo_globals, config)?;
         #[cfg(target_os = "openbsd")]
         {
-            pledge::pledge("stdio rpath", None)
+            let promises = if drw.config.history_enabled {
+                "stdio rpath wpath cpath"
+            } else {
+                "stdio rpath"
+            };
+            pledge::pledge(promises, None)
                 .map_err(|_| Die::Stderr("Could not pledge".to_owned()))?;
         }
 

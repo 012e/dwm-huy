@@ -1,4 +1,5 @@
 use libc::{c_int, c_uint};
+use std::path::PathBuf;
 use x11::xlib::Window;
 
 pub enum Schemes {
@@ -40,6 +41,8 @@ pub struct Config {
     pub render_rightalign: bool,
     pub render_default_width: DefaultWidth,
     pub nostdin: bool,
+    pub history_file: Option<PathBuf>,
+    pub history_enabled: bool,
 }
 
 pub struct ConfigDefault {}
@@ -63,6 +66,8 @@ impl Default for Config {
             render_rightalign: ConfigDefault::render_rightalign(),
             render_default_width: ConfigDefault::render_default_width(),
             nostdin: ConfigDefault::nostdin(),
+            history_file: ConfigDefault::history_file(),
+            history_enabled: ConfigDefault::history_enabled(),
         }
     }
 }

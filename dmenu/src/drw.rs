@@ -20,8 +20,10 @@ use x11::xrender::XGlyphInfo;
 
 use crate::config::*;
 use crate::fnt::*;
+use crate::frecency::FrecencyDb;
 use crate::globals::*;
 use crate::item::{Direction::*, Items};
+use crate::matcher::FuzzyMatcher;
 use crate::result::*;
 
 #[derive(PartialEq, Debug)]
@@ -48,6 +50,8 @@ pub struct Drw {
     pub config: Config,
     pub input: String,
     pub items: Option<Items>,
+    pub matcher: FuzzyMatcher,
+    pub frecency: FrecencyDb,
 }
 
 impl Drw {

@@ -115,6 +115,7 @@ impl Drw {
                             .graphemes(true)
                             .take(self.pseudo_globals.cursor)
                             .collect::<String>();
+                        self.items.as_mut().unwrap().curr = 0;
                         return self.draw().map(|_| false);
                     }
                     (XK_u, control) => {
@@ -125,6 +126,7 @@ impl Drw {
                             .skip(self.pseudo_globals.cursor)
                             .collect::<String>();
                         self.pseudo_globals.cursor = 0;
+                        self.items.as_mut().unwrap().curr = 0;
                         return self.draw().map(|_| false);
                     }
                     (XK_w, control) | (XK_BackSpace, control) => {
@@ -160,6 +162,7 @@ impl Drw {
                             .rev()
                             .collect::<String>();
                         self.pseudo_globals.cursor = found;
+                        self.items.as_mut().unwrap().curr = 0;
                         return self.draw().map(|_| false);
                     }
                     (XK_Delete, control) => {
@@ -188,6 +191,7 @@ impl Drw {
                                 }
                             })
                             .collect::<String>();
+                        self.items.as_mut().unwrap().curr = 0;
                         return self.draw().map(|_| false);
                     }
                     (XK_y, control) | (XK_Y, control) => {
@@ -413,6 +417,7 @@ impl Drw {
                         iter.next(); // get rid of one char
                         self.input.push_str(&iter.collect::<String>());
                         self.pseudo_globals.cursor -= 1;
+                        self.items.as_mut().unwrap().curr = 0;
                     } else {
                         return Ok(false);
                     }
@@ -426,6 +431,7 @@ impl Drw {
                             .collect::<String>();
                         iter.next(); // get rid of one char
                         self.input.push_str(&iter.collect::<String>());
+                        self.items.as_mut().unwrap().curr = 0;
                     } else {
                         return Ok(false);
                     }
@@ -502,6 +508,7 @@ impl Drw {
                 self.input.push_str(&clip);
                 self.input.push_str(&iter.collect::<String>());
                 self.pseudo_globals.cursor += added;
+                self.items.as_mut().unwrap().curr = 0;
             }
         }
         self.draw()

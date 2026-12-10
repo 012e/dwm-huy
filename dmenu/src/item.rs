@@ -176,8 +176,18 @@ impl Items {
         )?;
 
         if matched_partitions.len() == 0 {
-            drw.items.as_mut().unwrap().cached_partitions = matched_partitions;
+            let items = drw.items.as_mut().unwrap();
+            items.curr = 0;
+            items.cached_partitions = matched_partitions;
             return Ok(false); // nothing to draw
+        }
+
+        let total_matches: usize = matched_partitions.iter().map(|p| p.len()).sum();
+        if total_matches > 0 {
+            let items = drw.items.as_mut().unwrap();
+            if items.curr >= total_matches {
+                items.curr = total_matches - 1;
+            }
         }
 
         let (partition_i, partition) = Partition::decompose(&matched_partitions, drw);
