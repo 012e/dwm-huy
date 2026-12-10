@@ -58,6 +58,8 @@ jobs:
     outputs:
       val: ${{ steps.plan.outputs.manifest }}
       tag: ${{ steps.plan.outputs.tag }}
+      dist-tag: ${{ steps.plan.outputs.dist-tag }}
+      app-version: ${{ steps.plan.outputs.app-version }}
       tag-flag: ${{ steps.plan.outputs.tag-flag }}
       publishing: ${{ !github.event.pull_request }}
     env:
@@ -86,22 +88,29 @@ jobs:
         shell: bash
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            TAG=""
+            DIST_TAG=""
+            RELEASE_TAG=""
+            APP_VERSION=""
             TAG_FLAG=""
             dist plan --output-format=json > plan-dist-manifest.json
           else
             if [ "${{ github.ref_type }}" = "tag" ]; then
-              TAG="${{ github.ref_name }}"
+              DIST_TAG="${{ github.ref_name }}"
+              RELEASE_TAG="${{ github.ref_name }}"
+              APP_VERSION=""
             else
-              DMENU_VERSION=$(dist plan --output-format=json | jq -r '.releases[0].app_version')
-              TAG="dmenu-v${DMENU_VERSION}"
+              APP_VERSION=$(dist plan --output-format=json | jq -r '.releases[0].app_version')
+              DIST_TAG="dmenu-v${APP_VERSION}"
+              RELEASE_TAG="nightly"
             fi
-            TAG_FLAG="--tag=${TAG}"
+            TAG_FLAG="--tag=${DIST_TAG}"
             dist host --steps=create "$TAG_FLAG" --output-format=json > plan-dist-manifest.json
           fi
           echo "dist ran successfully"
           cat plan-dist-manifest.json
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "dist-tag=${DIST_TAG}" >> "$GITHUB_OUTPUT"
+          echo "app-version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag-flag=${TAG_FLAG}" >> "$GITHUB_OUTPUT"
           echo "manifest=$(jq -c "." plan-dist-manifest.json)" >> "$GITHUB_OUTPUT"
       - name: "Upload dist-manifest.json"
@@ -226,6 +235,14 @@ jobs:
           echo "dist ran successfully"
 
           python3 scripts/patch_win_installer.py target/distrib/dmenu-installer.ps1
+          if [ -n "${{ needs.plan.outputs.tag }}" ] && [ "${{ needs.plan.outputs.tag }}" != "${{ needs.plan.outputs.dist-tag }}" ]; then
+            python3 scripts/patch_release_tag.py \
+              --dist-tag "${{ needs.plan.outputs.dist-tag }}" \
+              --release-tag "${{ needs.plan.outputs.tag }}" \
+              --app-version "${{ needs.plan.outputs.app-version }}" \
+              --sh target/distrib/dmenu-installer.sh \
+              --ps1 target/distrib/dmenu-installer.ps1
+          fi
 
           # Parse out what we just built and upload it to scratch storage
           echo "paths<<EOF" >> "$GITHUB_OUTPUT"
@@ -275,6 +292,13 @@ jobs:
         shell: bash
         run: |
           dist host ${{ needs.plan.outputs.tag-flag }} --steps=upload --steps=release --output-format=json > dist-manifest.json
+          if [ -n "${{ needs.plan.outputs.tag }}" ] && [ "${{ needs.plan.outputs.tag }}" != "${{ needs.plan.outputs.dist-tag }}" ]; then
+            python3 scripts/patch_release_tag.py \
+              --dist-tag "${{ needs.plan.outputs.dist-tag }}" \
+              --release-tag "${{ needs.plan.outputs.tag }}" \
+              --app-version "${{ needs.plan.outputs.app-version }}" \
+              --manifest dist-manifest.json
+          fi
           echo "artifacts uploaded and released successfully"
           cat dist-manifest.json
           echo "manifest=$(jq -c "." dist-manifest.json)" >> "$GITHUB_OUTPUT"
