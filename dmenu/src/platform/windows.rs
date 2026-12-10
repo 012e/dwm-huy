@@ -23,8 +23,8 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{
-    GetLastError, GlobalFree, HGLOBAL, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT,
-    WPARAM,
+    CloseHandle, GetLastError, GlobalFree, ERROR_ALREADY_EXISTS, HANDLE, HGLOBAL, HWND,
+    INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, EnumDisplayMonitors, GetMonitorInfoW, InvalidateRect, MonitorFromPoint,
@@ -32,13 +32,18 @@ use windows_sys::Win32::Graphics::Gdi::{
     MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
 };
 use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_DISK, FILE_TYPE_PIPE};
-use windows_sys::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE};
+use windows_sys::Win32::System::Console::{
+    AttachConsole, FreeConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_INPUT_HANDLE,
+    STD_OUTPUT_HANDLE,
+};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows_sys::Win32::System::Threading::{
+    AttachThreadInput, CreateMutexW, GetCurrentThreadId,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SendInput, SetActiveWindow, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
     KEYEVENTF_KEYUP, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
@@ -767,6 +772,50 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
+/// Attach to the parent terminal console (if any) when stdout isn't already redirected,
+/// so CLI invocations (`dmenu --help`, `dmenu --version`, `dir /b | dmenu`) still print output
+/// even though the binary uses `windows_subsystem = "windows"`.
+pub fn attach_parent_console_if_needed() {
+    unsafe {
+        let h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if h_out.is_null() || h_out == INVALID_HANDLE_VALUE {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+struct SingleInstanceGuard(HANDLE);
+
+impl SingleInstanceGuard {
+    /// Returns `Ok(Some(guard))` if this process owns the daemon mutex,
+    /// or `Ok(None)` if another `dmenu` Win-key daemon instance is already running.
+    fn acquire() -> CompResult<Option<Self>> {
+        let name = to_wide_null("Local\\DmenuWinDaemon");
+        unsafe {
+            let handle = CreateMutexW(ptr::null(), 0, name.as_ptr());
+            if handle.is_null() {
+                return Die::stderr(format!(
+                    "dmenu: CreateMutexW failed (error {})",
+                    GetLastError()
+                ));
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(handle);
+                return Ok(None);
+            }
+            Ok(Some(Self(handle)))
+        }
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
 /// Returns `true` only when stdin is explicitly piped or redirected from a file
 /// (e.g. `dir /b | dmenu` or `dmenu < items.txt`). Returns `false` for both interactive
 /// consoles AND GUI/Startup/Explorer launches where stdin is detached (`NULL`).
@@ -788,6 +837,19 @@ pub fn run(config: Config) -> CompResult<()> {
     let daemon_mode = config.daemon_mode.unwrap_or(!piped);
     let app_launcher_mode = !piped && !config.nostdin;
 
+    let _single_instance = if daemon_mode {
+        // Detach from any parent console so closing the terminal doesn't kill the background daemon.
+        unsafe {
+            FreeConsole();
+        }
+        match SingleInstanceGuard::acquire()? {
+            Some(guard) => Some(guard),
+            None => return Ok(()),
+        }
+    } else {
+        None
+    };
+
     let mut fonts = FontEngine::new(&config.fontstrings)?;
     let font_h = fonts.max_font_height();
     let mut state = MenuState::new(config, font_h);
@@ -797,7 +859,7 @@ pub fn run(config: Config) -> CompResult<()> {
     } else if app_launcher_mode {
         discover_windows_apps(&mut fonts, state.lrpad)
     } else {
-        read_stdin_items(&mut fonts, state.lrpad)?
+        read_stdin_items(&mut fonts, state.lrpad, state.config.lines == 0)?
     };
     state.set_items(initial_items);
 

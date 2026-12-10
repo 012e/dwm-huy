@@ -226,56 +226,61 @@ impl MenuState {
             0
         };
 
-        let rangle_width = measurer.measure_text(">") + self.lrpad;
-        let langle_width = measurer.measure_text("<") + self.lrpad;
-        let input_textw = measurer.measure_text(&self.input) + self.lrpad;
-
-        self.inputw = match self.config.render_default_width {
-            DefaultWidth::Min => items_to_draw
-                .iter()
-                .fold(0, |acc, it| acc.max(it.width))
-                .min(self.w / 3)
-                .min(input_textw),
-            DefaultWidth::Items => {
-                if self.items.data.is_empty() {
-                    input_textw.min(self.w / 3)
-                } else {
-                    self.items
-                        .data
-                        .iter()
-                        .fold(0, |acc, it| acc.max(it.width))
-                        .min(self.w / 3)
-                }
-            }
-            DefaultWidth::Max => {
-                let source = if self.items.data.is_empty() {
-                    &items_to_draw
-                } else {
-                    &self.items.data
-                };
-                if source.is_empty() {
-                    self.w - self.promptw
-                } else {
-                    let idx = self.items.curr.min(source.len() - 1);
-                    let mut w = self.w - self.promptw - source[idx].width;
-                    if idx < source.len() - 1 {
-                        w -= rangle_width;
-                    }
-                    if idx > 0 {
-                        w -= langle_width;
-                    }
-                    w
-                }
-            }
-            DefaultWidth::Custom(pct) => (self.w as f32 * (pct as f32) / 100.0) as i32,
-        };
-
-        let eff_langle = if self.config.render_default_width != DefaultWidth::Min
-            || self.config.render_default_width == DefaultWidth::Items
-        {
-            langle_width
+        let (eff_langle, rangle_width) = if vertical {
+            (0, 0)
         } else {
-            0
+            let rangle_width = measurer.measure_text(">") + self.lrpad;
+            let langle_width = measurer.measure_text("<") + self.lrpad;
+            let input_textw = measurer.measure_text(&self.input) + self.lrpad;
+
+            self.inputw = match self.config.render_default_width {
+                DefaultWidth::Min => items_to_draw
+                    .iter()
+                    .fold(0, |acc, it| acc.max(it.width))
+                    .min(self.w / 3)
+                    .min(input_textw),
+                DefaultWidth::Items => {
+                    if self.items.data.is_empty() {
+                        input_textw.min(self.w / 3)
+                    } else {
+                        self.items
+                            .data
+                            .iter()
+                            .fold(0, |acc, it| acc.max(it.width))
+                            .min(self.w / 3)
+                    }
+                }
+                DefaultWidth::Max => {
+                    let source = if self.items.data.is_empty() {
+                        &items_to_draw
+                    } else {
+                        &self.items.data
+                    };
+                    if source.is_empty() {
+                        self.w - self.promptw
+                    } else {
+                        let idx = self.items.curr.min(source.len() - 1);
+                        let mut w = self.w - self.promptw - source[idx].width;
+                        if idx < source.len() - 1 {
+                            w -= rangle_width;
+                        }
+                        if idx > 0 {
+                            w -= langle_width;
+                        }
+                        w
+                    }
+                }
+                DefaultWidth::Custom(pct) => (self.w as f32 * (pct as f32) / 100.0) as i32,
+            };
+
+            let eff_langle = if self.config.render_default_width != DefaultWidth::Min
+                || self.config.render_default_width == DefaultWidth::Items
+            {
+                langle_width
+            } else {
+                0
+            };
+            (eff_langle, rangle_width)
         };
 
         let matched_partitions =

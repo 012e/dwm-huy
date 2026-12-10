@@ -1,6 +1,6 @@
 //! Layer 3: OS-specific windowing, input, clipboard, wakeup, and launcher backends.
 
-use std::io::{self, BufRead};
+use std::io::{self, Read};
 
 use crate::core::config::Config;
 use crate::core::item::Item;
@@ -14,16 +14,33 @@ mod linux;
 #[cfg(target_os = "windows")]
 mod windows;
 
-/// Read newline-delimited menu items from stdin and measure their pixel widths.
-pub fn read_stdin_items(fonts: &mut FontEngine, lrpad: i32) -> CompResult<Vec<Item>> {
-    let mut items = Vec::new();
-    for line in io::stdin().lock().lines() {
-        let text = match line {
-            Ok(l) => l,
-            Err(e) => return Die::stderr(format!("Could not read from stdin: {}", e)),
+#[cfg(target_os = "windows")]
+pub use windows::attach_parent_console_if_needed;
+
+/// Read newline-delimited menu items from stdin, optionally measuring their pixel widths.
+///
+/// Vertical menus (`lines > 0`) draw every row across the full window width and never use
+/// per-item pixel widths, so skipping eager text measurement avoids measuring thousands of
+/// off-screen items at startup.
+pub fn read_stdin_items(
+    fonts: &mut FontEngine,
+    lrpad: i32,
+    measure_widths: bool,
+) -> CompResult<Vec<Item>> {
+    let mut raw = String::new();
+    if let Err(e) = io::stdin().lock().read_to_string(&mut raw) {
+        return Die::stderr(format!("Could not read from stdin: {}", e));
+    }
+
+    let line_count = raw.bytes().filter(|&b| b == b'\n').count() + 1;
+    let mut items = Vec::with_capacity(line_count);
+    for line in raw.lines() {
+        let width = if measure_widths {
+            fonts.measure_text(line) + lrpad
+        } else {
+            0
         };
-        let width = fonts.measure_text(&text) + lrpad;
-        items.push(Item::normal(text, width));
+        items.push(Item::normal(line.to_owned(), width));
     }
     Ok(items)
 }

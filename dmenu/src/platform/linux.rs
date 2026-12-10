@@ -702,14 +702,15 @@ pub fn run(config: Config) -> CompResult<()> {
         }));
     }
 
+    let measure_widths = state.config.lines == 0;
     let items = if state.config.nostdin {
         x11.grab_keyboard(state.config.embed)?;
         Vec::new()
     } else if state.config.fast && !std::io::stdin().is_terminal() {
         x11.grab_keyboard(state.config.embed)?;
-        read_stdin_items(&mut fonts, state.lrpad)?
+        read_stdin_items(&mut fonts, state.lrpad, measure_widths)?
     } else {
-        let items = read_stdin_items(&mut fonts, state.lrpad)?;
+        let items = read_stdin_items(&mut fonts, state.lrpad, measure_widths)?;
         x11.grab_keyboard(state.config.embed)?;
         items
     };

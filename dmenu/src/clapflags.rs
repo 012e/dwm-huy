@@ -55,6 +55,12 @@ lazy_static::lazy_static! {
 }
 
 pub fn validate(config: &mut Config) -> CompResult<()> {
+    // Fast path: when invoked with no CLI flags (e.g. `dmenu_path | dmenu`),
+    // skip parsing `cli_base.yml` and constructing `clap::App`.
+    if std::env::args_os().len() <= 1 {
+        return Ok(());
+    }
+
     if CLAP_FLAGS.occurrences_of("version") > 2 {
         eprintln!("More than 2 version flags do nothing special");
     }

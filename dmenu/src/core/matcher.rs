@@ -76,22 +76,29 @@ impl FuzzyMatcher {
                 return (0..items.len()).collect();
             }
 
-            let mut scored: Vec<(usize, f64, u64)> = items
-                .iter()
-                .enumerate()
-                .map(|(idx, item)| {
-                    let text = text_of(item);
-                    (idx, frecency.score(text, now), frecency.last_accessed(text))
-                })
-                .collect();
+            // Only items with non-zero frecency need sorting; cold items retain stdin order.
+            let mut hot: Vec<(usize, f64, u64)> = Vec::new();
+            let mut cold: Vec<usize> = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let text = text_of(item);
+                let score = frecency.score(text, now);
+                if score > 0.0 {
+                    hot.push((idx, score, frecency.last_accessed(text)));
+                } else {
+                    cold.push(idx);
+                }
+            }
 
-            scored.sort_by(|a, b| {
+            hot.sort_by(|a, b| {
                 b.1.total_cmp(&a.1)
                     .then_with(|| b.2.cmp(&a.2))
                     .then_with(|| a.0.cmp(&b.0))
             });
 
-            return scored.into_iter().map(|(idx, _, _)| idx).collect();
+            let mut out = Vec::with_capacity(items.len());
+            out.extend(hot.into_iter().map(|(idx, _, _)| idx));
+            out.extend(cold);
+            return out;
         }
 
         let mut scored: Vec<ScoredMatch> = Vec::new();
