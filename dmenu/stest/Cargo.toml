@@ -6,3 +6,6 @@ license = "GPL-3.0-only"
 
 [dependencies]
 clap = { version = "4.1.8", features = ["derive"] }
+
+[package.metadata.dist]
+dist = false

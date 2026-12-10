@@ -1,0 +1,35 @@
+[workspace]
+members = ["cargo:."]
+
+# Config for 'dist'
+[dist]
+# The preferred dist version to use in CI (Cargo.toml SemVer syntax)
+cargo-dist-version = "0.34.0"
+# CI backends to support
+ci = "github"
+# The installers to generate for each app
+installers = ["shell", "powershell"]
+# Target platforms to build apps for (Rust target-triple syntax)
+targets = [
+  "aarch64-unknown-linux-gnu",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-pc-windows-msvc",
+  "x86_64-pc-windows-msvc",
+]
+# Path that installers should place binaries in
+install-path = "CARGO_HOME"
+# Where to host releases
+hosting = "github"
+# Whether to install an updater program
+install-updater = false
+# Build only distributed packages (dmenu) instead of the entire workspace (dwm/stest are Unix-only)
+precise-builds = true
+# Build artifacts on PRs to verify Windows and Linux builds before tagging
+pr-run-mode = "upload"
+# Allow custom edits to .github/workflows/release.yml (releasing on main/master pushes)
+allow-dirty = ["ci"]
+
+[dist.dependencies.apt]
+libx11-dev = { stage = ["build"], targets = ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] }
+libxinerama-dev = { stage = ["build"], targets = ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] }
+pkg-config = { stage = ["build"], targets = ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] }

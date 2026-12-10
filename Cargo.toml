@@ -4,6 +4,7 @@ version = "6.8.0"
 edition = "2024"
 description = "Dynamic window manager for X11 (idiomatic Rust port of dwm-huy)"
 license = "GPL-3.0-only"
+repository = "https://github.com/012e/dwm-huy"
 default-run = "dwm"
 
 [dependencies]
@@ -42,5 +43,13 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
+
 [lints.rust]
 unsafe_code = "forbid"
+
+[package.metadata.dist]
+dist = false

@@ -5,6 +5,7 @@ authors = ["Shizcow <pohl.devin@gmail.com>"]
 edition = "2021"
 description = "Cross-platform dynamic menu for Linux (X11) and Windows (Win32)"
 license = "GPL-3.0-only"
+repository = "https://github.com/012e/dwm-huy"
 build = "build.rs"
 
 [[bin]]
@@ -53,3 +54,6 @@ windows-sys = { version = "0.61", features = [
 [features]
 Xinerama = []
 default = ["Xinerama"]
+
+[package.metadata.dist]
+dist = true
