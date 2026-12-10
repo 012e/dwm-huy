@@ -193,6 +193,11 @@ pub fn validate(config: &mut Config) -> CompResult<()> {
         config.history_enabled = false;
     }
 
+    // no_numbat
+    if CLAP_FLAGS.occurrences_of("no_numbat") >= 1 {
+        config.numbat_enabled = false;
+    }
+
     // render_minheight
     if let Some(minheight) = CLAP_FLAGS.value_of("render_minheight") {
         config.render_minheight = minheight.parse::<u32>().map_err(|_| {

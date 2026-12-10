@@ -12,11 +12,13 @@ name = "dmenu"
 path = "src/main.rs"
 
 [dependencies]
+attohttpc = { version = "0.27.0", default-features = false, features = ["tls-rustls-webpki-roots"] }
 clap = { version = "2.33.3", features = ["yaml"] }
 itertools = "0.9"
 lazy_static = "1.4.0"
 libc = "0.2"
 nucleo-matcher = "0.3"
+numbat = { version = "1.24.0", default-features = false }
 regex = "1"
 rustc_version_runtime = "0.2.0"
 servo-fontconfig = "0.5.0"

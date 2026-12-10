@@ -24,6 +24,7 @@ use crate::frecency::FrecencyDb;
 use crate::globals::*;
 use crate::item::{Direction::*, Items};
 use crate::matcher::FuzzyMatcher;
+use crate::numbat_calc::NumbatEvaluator;
 use crate::result::*;
 
 #[derive(PartialEq, Debug)]
@@ -52,6 +53,7 @@ pub struct Drw {
     pub items: Option<Items>,
     pub matcher: FuzzyMatcher,
     pub frecency: FrecencyDb,
+    pub numbat: NumbatEvaluator,
 }
 
 impl Drw {

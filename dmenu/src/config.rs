@@ -43,6 +43,7 @@ pub struct Config {
     pub nostdin: bool,
     pub history_file: Option<PathBuf>,
     pub history_enabled: bool,
+    pub numbat_enabled: bool,
 }
 
 pub struct ConfigDefault {}
@@ -68,6 +69,7 @@ impl Default for Config {
             nostdin: ConfigDefault::nostdin(),
             history_file: ConfigDefault::history_file(),
             history_enabled: ConfigDefault::history_enabled(),
+            numbat_enabled: ConfigDefault::numbat_enabled(),
         }
     }
 }

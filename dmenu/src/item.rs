@@ -20,12 +20,19 @@ pub enum Direction {
 }
 pub use Direction::*;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemKind {
+    Normal,
+    Numbat(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct Item {
     // dmenu entry
     pub text: String,
     pub out: bool,
     pub width: c_int,
+    pub kind: ItemKind,
 }
 
 impl Item {
@@ -34,6 +41,16 @@ impl Item {
             out,
             width: drw.textw(Other(&text))?,
             text,
+            kind: ItemKind::Normal,
+        })
+    }
+    pub fn numbat(value: String, drw: &mut Drw) -> CompResult<Self> {
+        let display = format!("= {}", value);
+        Ok(Self {
+            out: false,
+            width: drw.textw(Other(&display))?,
+            text: display,
+            kind: ItemKind::Numbat(value),
         })
     }
     pub fn draw(&self, x: c_int, y: c_int, w: c_int, drw: &mut Drw) -> CompResult<c_int> {
@@ -141,22 +158,38 @@ impl Items {
                 .fold(0, |acc, w| acc.max(w.width))
                 .min(drw.w / 3)
                 .min(drw.textw(Input)?),
-            DefaultWidth::Items => drw
-                .get_items()
-                .iter()
-                .fold(0, |acc, w| acc.max(w.width))
-                .min(drw.w / 3),
+            DefaultWidth::Items => {
+                let items = drw.get_items();
+                if items.is_empty() {
+                    drw.textw(Input)?.min(drw.w / 3)
+                } else {
+                    items
+                        .iter()
+                        .fold(0, |acc, w| acc.max(w.width))
+                        .min(drw.w / 3)
+                }
+            }
             DefaultWidth::Max => {
                 let curr = drw.items.as_ref().unwrap().curr;
                 let data = drw.get_items();
-                let mut w = drw.w - drw.pseudo_globals.promptw - data[curr].width;
-                if curr < data.len() - 1 {
-                    w -= rangle_width;
+                let source = if data.is_empty() {
+                    &items_to_draw
+                } else {
+                    data
+                };
+                if source.is_empty() {
+                    drw.w - drw.pseudo_globals.promptw
+                } else {
+                    let idx = curr.min(source.len() - 1);
+                    let mut w = drw.w - drw.pseudo_globals.promptw - source[idx].width;
+                    if idx < source.len() - 1 {
+                        w -= rangle_width;
+                    }
+                    if idx > 0 {
+                        w -= langle_width;
+                    }
+                    w
                 }
-                if curr > 0 {
-                    w -= langle_width;
-                }
-                w
             }
             DefaultWidth::Custom(width) => (drw.w as f32 * (width as f32) / 100.0) as i32,
         };

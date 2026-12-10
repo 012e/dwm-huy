@@ -13,6 +13,7 @@ use crate::frecency::FrecencyDb;
 use crate::globals::*;
 use crate::item::Items;
 use crate::matcher::FuzzyMatcher;
+use crate::numbat_calc::NumbatEvaluator;
 use crate::result::*;
 use crate::util::*;
 
@@ -57,6 +58,7 @@ impl Drw {
                 items: None,
                 matcher: FuzzyMatcher::new(),
                 frecency,
+                numbat: NumbatEvaluator::new(),
             };
 
             ret.fontset_create()?;
@@ -81,7 +83,11 @@ impl Drw {
                 ret.pseudo_globals.schemeset[j] = ret.scm_create(ret.config.colors[j])?;
             }
 
-            ret.config.lines = ret.config.lines.min(ret.get_items().len() as u32);
+            let min_lines = if ret.config.numbat_enabled { 1 } else { 0 };
+            ret.config.lines = ret
+                .config
+                .lines
+                .min((ret.get_items().len().max(min_lines)) as u32);
 
             Ok(ret)
         }

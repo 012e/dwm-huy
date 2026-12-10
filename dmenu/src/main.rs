@@ -8,6 +8,7 @@ mod globals;
 mod init;
 mod item;
 mod matcher;
+mod numbat_calc;
 mod plugin_entry;
 mod result;
 mod run;
@@ -68,10 +69,11 @@ fn try_main() -> CompResult<()> {
         let mut drw = Drw::new(dpy, screen, root, wa.assume_init(), pseudo_globals, config)?;
         #[cfg(target_os = "openbsd")]
         {
-            let promises = if drw.config.history_enabled {
-                "stdio rpath wpath cpath"
-            } else {
-                "stdio rpath"
+            let promises = match (drw.config.history_enabled, drw.config.numbat_enabled) {
+                (true, true) => "stdio rpath wpath cpath proc exec inet dns",
+                (true, false) => "stdio rpath wpath cpath",
+                (false, true) => "stdio rpath wpath cpath proc exec inet dns",
+                (false, false) => "stdio rpath",
             };
             pledge::pledge(promises, None)
                 .map_err(|_| Die::Stderr("Could not pledge".to_owned()))?;

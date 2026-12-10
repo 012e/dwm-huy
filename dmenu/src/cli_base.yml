@@ -123,3 +123,6 @@ args:
   - no_history:
       help: Disable reading and writing frecency history
       long: no-history
+  - no_numbat:
+      help: Disable numbat expression evaluation fallback when no items match
+      long: no-numbat

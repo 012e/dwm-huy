@@ -10,7 +10,7 @@ use x11::xlib::{
 };
 
 use crate::drw::Drw;
-use crate::item::Partition;
+use crate::item::{ItemKind, Partition};
 use crate::result::*;
 use crate::util::grabfocus;
 
@@ -269,13 +269,10 @@ impl Drw {
                             &self.items.as_ref().unwrap().cached_partitions,
                             self,
                         ); // find the current selection
-                           // and print
-                        self.dispose(
-                            self.items.as_ref().unwrap().cached_partitions[partition][partition_i]
-                                .text
-                                .clone(),
-                            (state & ControlMask) == 0,
-                        )
+                        let selected = self.items.as_ref().unwrap().cached_partitions[partition]
+                            [partition_i]
+                            .clone();
+                        self.dispose_item(selected, (state & ControlMask) == 0)
                     } else {
                         // if Shift-Enter (or no valid options), print contents exactly as in input and return, ignoring selection
                         self.dispose(self.input.clone(), (state & ControlMask) == 0)
@@ -288,10 +285,12 @@ impl Drw {
                             &self.items.as_ref().unwrap().cached_partitions,
                             self,
                         ); // and autocomplete
-                        self.input = self.items.as_mut().unwrap().cached_partitions[partition]
-                            [partition_i]
-                            .text
-                            .clone();
+                        let selected = &self.items.as_ref().unwrap().cached_partitions[partition]
+                            [partition_i];
+                        self.input = match &selected.kind {
+                            ItemKind::Normal => selected.text.clone(),
+                            ItemKind::Numbat(value) => value.clone(),
+                        };
                         self.pseudo_globals.cursor = self.input.graphemes(true).count();
                         self.items.as_mut().unwrap().curr = 0;
                     } else {

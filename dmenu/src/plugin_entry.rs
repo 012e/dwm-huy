@@ -2,7 +2,7 @@
 use crate::clapflags::CLAP_FLAGS;
 use crate::drw::Drw;
 #[allow(unused_imports)]
-use crate::item::{Item, MatchCode};
+use crate::item::{Item, ItemKind, MatchCode};
 #[allow(unused_imports)]
 use crate::result::*;
 
@@ -13,6 +13,7 @@ use crate::config::ConfigDefault;
 use crate::config::DefaultWidth;
 use crate::config::Schemes::*;
 use crate::frecency;
+use crate::numbat_calc;
 use std::path::PathBuf;
 
 impl Drw {
@@ -46,6 +47,18 @@ impl Drw {
         Ok(recommendation)
     }
 
+    pub fn dispose_item(&mut self, item: Item, recommendation: bool) -> CompResult<bool> {
+        match item.kind {
+            ItemKind::Normal => self.dispose(item.text, recommendation),
+            ItemKind::Numbat(value) => {
+                numbat_calc::copy_to_clipboard(&value).map_err(|err| {
+                    Die::Stderr(format!("dmenu: failed to copy numbat result: {}", err))
+                })?;
+                Ok(recommendation)
+            }
+        }
+    }
+
     /**
      * The following is called immediatly after gen_matches, taking its unwrapped output
      *
@@ -66,13 +79,19 @@ impl Drw {
     pub fn gen_matches(&mut self) -> CompResult<Vec<Item>> {
         let items = &self.items.as_ref().unwrap().data;
         let now = frecency::now_secs();
-        Ok(self.matcher.rank_items(
+        let matches = self.matcher.rank_items(
             items,
             &self.input,
             self.config.case_sensitive,
             &self.frecency,
             now,
-        ))
+        );
+        if matches.is_empty() && self.config.numbat_enabled {
+            if let Some(value) = self.numbat.eval(&self.input) {
+                return Ok(vec![Item::numbat(value, self)?]);
+            }
+        }
+        Ok(matches)
     }
 }
 
@@ -132,6 +151,9 @@ impl ConfigDefault {
         None
     }
     pub fn history_enabled() -> bool {
+        true
+    }
+    pub fn numbat_enabled() -> bool {
         true
     }
 }
