@@ -155,3 +155,12 @@ args:
   - no_numbat:
       help: Disable numbat expression evaluation fallback when no items match
       long: no-numbat
+  - daemon:
+      help: Run resident background launcher mode (default on Windows when stdin is a TTY)
+      long: daemon
+  - once:
+      help: Show menu once and exit instead of running the background Win-key daemon
+      long: once
+  - no_winkey:
+      help: Disable global bare-Win key hook in Windows daemon mode
+      long: no-winkey

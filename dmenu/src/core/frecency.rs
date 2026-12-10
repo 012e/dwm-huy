@@ -5,6 +5,8 @@ use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::core::config::{default_cache_dir, replace_file};
+
 pub const DEFAULT_MAX_AGE: f64 = 10_000.0;
 
 const HOUR: u64 = 3_600;
@@ -77,7 +79,7 @@ impl FrecencyDb {
         }
     }
 
-    /// Load a frecency database from `path` (or the default XDG cache path if `None`).
+    /// Load a frecency database from `path` (or the default cache path if `None`).
     /// Missing or unreadable files gracefully yield an empty database.
     pub fn load(path: Option<PathBuf>) -> Self {
         let resolved = path.or_else(default_history_path);
@@ -203,17 +205,7 @@ pub fn now_secs() -> u64 {
 }
 
 pub fn default_history_path() -> Option<PathBuf> {
-    if let Ok(xdg) = env::var("XDG_CACHE_HOME") {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("dmenu").join("frecency"));
-        }
-    }
-    if let Ok(home) = env::var("HOME") {
-        if !home.is_empty() {
-            return Some(PathBuf::from(home).join(".cache").join("dmenu").join("frecency"));
-        }
-    }
-    None
+    default_cache_dir().map(|dir| dir.join("frecency"))
 }
 
 fn configured_max_age() -> f64 {
@@ -299,7 +291,7 @@ fn write_entries(path: &Path, entries: &HashMap<String, FrecencyEntry>) -> io::R
         return Err(err);
     }
 
-    if let Err(err) = fs::rename(&tmp_path, path) {
+    if let Err(err) = replace_file(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
@@ -317,19 +309,19 @@ mod tests {
         let now = 1_700_000_000;
         let entry_recent = FrecencyEntry {
             rank: 4.0,
-            last_accessed: now - 30 * 60, // 30 mins ago (< 1h)
+            last_accessed: now - 30 * 60,
         };
         let entry_day = FrecencyEntry {
             rank: 4.0,
-            last_accessed: now - 3 * HOUR, // 3 hours ago (< 1d)
+            last_accessed: now - 3 * HOUR,
         };
         let entry_week = FrecencyEntry {
             rank: 4.0,
-            last_accessed: now - 3 * DAY, // 3 days ago (< 1w)
+            last_accessed: now - 3 * DAY,
         };
         let entry_old = FrecencyEntry {
             rank: 4.0,
-            last_accessed: now - 14 * DAY, // 2 weeks ago (>= 1w)
+            last_accessed: now - 14 * DAY,
         };
 
         assert_eq!(entry_recent.frecency(now), 16.0);
@@ -348,11 +340,8 @@ mod tests {
         }
         db.record("rare-a", now);
         db.record("rare-b", now);
-        // Total rank is 10.0 (at threshold, no aging yet)
         assert_eq!(db.len(), 3);
 
-        // One more selection pushes total to 11.0 > 10.0 -> factor = 9.0 / 11.0 ~= 0.818
-        // rare-a and rare-b drop to ~0.818 < 1.0 and are pruned; firefox stays (~7.36)
         db.record("firefox", now + 10);
         assert_eq!(db.len(), 1);
         assert!(db.get("rare-a").is_none());

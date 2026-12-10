@@ -3,15 +3,9 @@ use std::fmt;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config as NucleoConfig, Matcher, Utf32Str};
 
-use crate::frecency::FrecencyDb;
-use crate::item::Item;
+use crate::core::frecency::FrecencyDb;
+use crate::core::item::Item;
 
-/// Weight applied to `ln(1 + frecency)` when blending zoxide-style frecency with
-/// `nucleo-matcher` fuzzy scores.
-///
-/// Logarithmic scaling ensures recent/frequent selections meaningfully boost
-/// comparable matches (e.g. `firefox` vs `firefox-esr`) without allowing a weak
-/// scattered fuzzy match to override a tight prefix/exact match.
 const FRECENCY_WEIGHT: f64 = 12.0;
 
 pub struct FuzzyMatcher {
@@ -156,7 +150,7 @@ pub fn combined_score(fuzzy_score: u32, frecency: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frecency::DEFAULT_MAX_AGE;
+    use crate::core::frecency::DEFAULT_MAX_AGE;
 
     fn rank<'a>(
         matcher: &mut FuzzyMatcher,
@@ -205,9 +199,6 @@ mod tests {
         let mut db = FrecencyDb::in_memory(DEFAULT_MAX_AGE);
         let now = 1_700_000_000;
 
-        // "ghostty" accessed 1x recently (frecency = 1 * 4 = 4.0)
-        // "firefox" accessed 3x two hours ago (frecency = 3 * 2 = 6.0)
-        // "nvim" accessed 2x ten days ago (frecency = 2 / 4 = 0.5)
         db.record("ghostty", now - 60);
         for _ in 0..3 {
             db.record("firefox", now - 2 * 3600);
@@ -230,12 +221,10 @@ mod tests {
         let mut db = FrecencyDb::in_memory(DEFAULT_MAX_AGE);
         let now = 1_700_000_000;
 
-        // Without history, shorter "chrome" beats "chromium" for query "chr"
         let items = ["chromedriver", "chromium", "chrome"];
         let without = rank(&mut matcher, &items, "chr", false, &db, now);
         assert_eq!(without[0], "chrome");
 
-        // After using "chromium" recently, it rises to the top for "chr"
         db.record("chromium", now - 30);
         let with = rank(&mut matcher, &items, "chr", false, &db, now);
         assert_eq!(with[0], "chromium");
@@ -247,7 +236,6 @@ mod tests {
         let mut db = FrecencyDb::in_memory(DEFAULT_MAX_AGE);
         let now = 1_700_000_000;
 
-        // Give "file-roller" a few launches, none for "firefox"
         for _ in 0..5 {
             db.record("file-roller", now - 60);
         }
@@ -261,13 +249,9 @@ mod tests {
     fn multi_token_query_supported() {
         let mut matcher = FuzzyMatcher::new();
         let db = FrecencyDb::disabled();
-        let items = [
-            "google-chrome-stable",
-            "google-earth-pro",
-            "chromium",
-        ];
+        let items = ["google-chrome-stable", "google-drive", "chromium"];
 
-        let res = rank(&mut matcher, &items, "goo st", false, &db, 1_000);
+        let res = rank(&mut matcher, &items, "goo stab", false, &db, 1_000);
         assert_eq!(res, vec!["google-chrome-stable"]);
     }
 }

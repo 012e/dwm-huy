@@ -1,13 +1,9 @@
 use std::collections::HashSet;
-use std::env;
 use std::fmt;
 use std::fs;
-use std::io::Write;
-use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -18,6 +14,8 @@ use numbat::{
     Context, FormatOptions, InterpreterResult, InterpreterSettings, NumbatError, TypeCheckError,
 };
 use regex::Regex;
+
+use crate::core::config::{default_cache_dir, replace_file};
 
 const JSDELIVR_EUR_URL: &str =
     "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/eur.json";
@@ -35,6 +33,10 @@ unit vietnamese_dong: Money = EUR / exchange_rate("VND")
 static CURRENCY_IDENTIFIERS: OnceLock<HashSet<String>> = OnceLock::new();
 static EXCHANGE_RATES_READY: OnceLock<bool> = OnceLock::new();
 
+/// Platform-agnostic callback invoked from the background worker thread when async exchange
+/// rates finish loading, waking the platform event loop.
+pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EvalOutcome {
     Value(String),
@@ -42,61 +44,9 @@ pub enum EvalOutcome {
     None,
 }
 
-struct WakeReadFd(RawFd);
-
-impl Drop for WakeReadFd {
-    fn drop(&mut self) {
-        unsafe {
-            libc::close(self.0);
-        }
-    }
-}
-
-struct WakeWriteFd(RawFd);
-
-impl WakeWriteFd {
-    fn signal(&self) {
-        let byte: u8 = 1;
-        unsafe {
-            let _ = libc::write(self.0, &byte as *const u8 as *const libc::c_void, 1);
-        }
-    }
-}
-
-impl Drop for WakeWriteFd {
-    fn drop(&mut self) {
-        unsafe {
-            libc::close(self.0);
-        }
-    }
-}
-
-fn create_wake_pipe() -> Option<(WakeReadFd, WakeWriteFd)> {
-    let mut fds = [0 as libc::c_int; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    for &fd in &fds {
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            if flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-            }
-            let fd_flags = libc::fcntl(fd, libc::F_GETFD);
-            if fd_flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
-            }
-        }
-    }
-    Some((WakeReadFd(fds[0]), WakeWriteFd(fds[1])))
-}
-
 enum CurrencyState {
     Idle,
-    Loading {
-        rx: Receiver<Option<String>>,
-        wake_read: Option<WakeReadFd>,
-    },
+    Loading { rx: Receiver<Option<String>> },
     Ready,
 }
 
@@ -107,6 +57,7 @@ pub struct NumbatEvaluator {
     currency_state: CurrencyState,
     rates_cache_path: Option<PathBuf>,
     custom_fetcher: Option<FetchFn>,
+    wake_callback: Option<WakeCallback>,
     last_input: Option<String>,
     last_outcome: EvalOutcome,
 }
@@ -137,13 +88,23 @@ impl NumbatEvaluator {
             currency_state: CurrencyState::Idle,
             rates_cache_path,
             custom_fetcher: None,
+            wake_callback: None,
             last_input: None,
             last_outcome: EvalOutcome::None,
         }
     }
 
+    /// Attach a wakeup callback called when background currency fetching completes.
+    pub fn set_wake_callback(&mut self, cb: WakeCallback) {
+        self.wake_callback = Some(cb);
+    }
+
     #[cfg(test)]
-    fn with_custom_fetcher<F>(rates_cache_path: Option<PathBuf>, fetcher: F) -> Self
+    fn with_custom_fetcher<F>(
+        rates_cache_path: Option<PathBuf>,
+        wake: Option<WakeCallback>,
+        fetcher: F,
+    ) -> Self
     where
         F: FnOnce(Option<PathBuf>) -> Option<String> + Send + 'static,
     {
@@ -152,6 +113,7 @@ impl NumbatEvaluator {
             currency_state: CurrencyState::Idle,
             rates_cache_path,
             custom_fetcher: Some(Box::new(fetcher)),
+            wake_callback: wake,
             last_input: None,
             last_outcome: EvalOutcome::None,
         }
@@ -161,19 +123,11 @@ impl NumbatEvaluator {
         matches!(self.currency_state, CurrencyState::Loading { .. })
     }
 
-    /// File descriptor that becomes readable when an in-flight background rate fetch completes.
-    pub fn wake_fd(&self) -> Option<RawFd> {
-        match &self.currency_state {
-            CurrencyState::Loading { wake_read, .. } => wake_read.as_ref().map(|w| w.0),
-            _ => None,
-        }
-    }
-
     /// Check if an in-flight background currency fetch has completed, installing rates into the
     /// context without blocking. Returns `true` if state transitioned and the UI should redraw.
     pub fn poll_rates_ready(&mut self) -> bool {
         let fetched = match &self.currency_state {
-            CurrencyState::Loading { rx, .. } => match rx.try_recv() {
+            CurrencyState::Loading { rx } => match rx.try_recv() {
                 Ok(xml) => Some(xml),
                 Err(TryRecvError::Disconnected) => Some(None),
                 Err(TryRecvError::Empty) => None,
@@ -188,17 +142,12 @@ impl NumbatEvaluator {
 
         let _ = xml_opt.map(|xml| self.install_rates_xml(&xml));
         self.currency_state = CurrencyState::Ready;
-        // Invalidate cached input so the next draw re-evaluates with loaded currencies.
         self.last_input = None;
         self.last_outcome = EvalOutcome::None;
         true
     }
 
     /// Evaluate `input` as a Numbat expression without blocking on network I/O.
-    ///
-    /// Lazily initializes the Numbat prelude on first non-empty call, loads cached currency
-    /// rates synchronously when fresh on disk, or spawns a background fetch returning
-    /// `EvalOutcome::Loading` when rates must be fetched over the network.
     pub fn eval(&mut self, input: &str) -> EvalOutcome {
         self.poll_rates_ready();
 
@@ -244,7 +193,6 @@ impl NumbatEvaluator {
 
                 match &self.currency_state {
                     CurrencyState::Idle => {
-                        // Fast non-blocking path: fresh disk cache or rates already set in process.
                         if self.custom_fetcher.is_none() {
                             if let Some(xml) = self.read_fresh_cached_xml() {
                                 let ok = self.install_rates_xml(&xml);
@@ -264,7 +212,6 @@ impl NumbatEvaluator {
                             }
                         }
 
-                        // Cold / stale cache: fetch in background thread so UI never blocks.
                         self.start_background_rates_fetch();
                         EvalOutcome::Loading
                     }
@@ -323,12 +270,9 @@ impl NumbatEvaluator {
 
     fn start_background_rates_fetch(&mut self) {
         let (tx, rx) = mpsc::channel();
-        let (wake_read, wake_write) = match create_wake_pipe() {
-            Some((r, w)) => (Some(r), Some(w)),
-            None => (None, None),
-        };
         let cache_path = self.rates_cache_path.clone();
         let custom_fetcher = self.custom_fetcher.take();
+        let wake = self.wake_callback.clone();
 
         thread::spawn(move || {
             let xml = match custom_fetcher {
@@ -336,12 +280,12 @@ impl NumbatEvaluator {
                 None => fetch_and_cache_or_stale_xml(cache_path.as_deref()),
             };
             let _ = tx.send(xml);
-            if let Some(writer) = wake_write {
-                writer.signal();
+            if let Some(cb) = wake {
+                cb();
             }
         });
 
-        self.currency_state = CurrencyState::Loading { rx, wake_read };
+        self.currency_state = CurrencyState::Loading { rx };
     }
 }
 
@@ -392,22 +336,7 @@ fn currency_identifiers() -> &'static HashSet<String> {
 }
 
 pub fn default_rates_cache_path() -> Option<PathBuf> {
-    if let Ok(xdg) = env::var("XDG_CACHE_HOME") {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("dmenu").join("exchange-rates.xml"));
-        }
-    }
-    if let Ok(home) = env::var("HOME") {
-        if !home.is_empty() {
-            return Some(
-                PathBuf::from(home)
-                    .join(".cache")
-                    .join("dmenu")
-                    .join("exchange-rates.xml"),
-            );
-        }
-    }
-    None
+    default_cache_dir().map(|dir| dir.join("exchange-rates.xml"))
 }
 
 fn looks_like_ecb_xml(xml: &str) -> bool {
@@ -425,7 +354,6 @@ fn is_cache_fresh(path: &Path) -> bool {
     };
     match SystemTime::now().duration_since(modified) {
         Ok(age) => age < RATES_CACHE_TTL,
-        // File timestamp slightly in the future (clock skew): treat as fresh.
         Err(_) => true,
     }
 }
@@ -454,12 +382,10 @@ fn write_cached_xml(path: &Path, xml: &str) {
     );
     let tmp_path = path.with_file_name(tmp_name);
     if fs::write(&tmp_path, xml.as_bytes()).is_ok() {
-        let _ = fs::rename(&tmp_path, path);
+        let _ = replace_file(&tmp_path, path);
     }
 }
 
-/// Convert a EUR-based JSON rate object (under `section_key`, e.g. `"eur"` or `"rates"`)
-/// into the `<Cube currency="XXX" rate="YYY"/>` XML format expected by `Context::set_exchange_rates`.
 fn json_rates_to_ecb_xml(json: &str, section_key: &str) -> Option<String> {
     let needle = format!("\"{}\"", section_key);
     let key_pos = json.find(&needle)?;
@@ -531,7 +457,6 @@ fn fetch_and_cache_or_stale_xml(cache_path: Option<&Path>) -> Option<String> {
         return Some(xml);
     }
 
-    // Offline fallback: reuse stale cached rates if available.
     cache_path.and_then(read_cached_xml)
 }
 
@@ -555,10 +480,8 @@ fn format_result(result: &InterpreterResult) -> Option<String> {
     };
 
     let formatted = match value {
-        // Bare function names (e.g. "sin", "now", "hex") are not useful calculation results.
         Value::FunctionReference(_) => return None,
         Value::FormatSpecifiers(None) => return None,
-        // Unquoted raw strings so e.g. `hex(255)` copies as `0xff`, not `"0xff"`.
         Value::String(s) => s.to_string(),
         other => other.pretty_print_with(&format_options()).to_string(),
     };
@@ -571,55 +494,10 @@ fn format_result(result: &InterpreterResult) -> Option<String> {
     }
 }
 
-/// Copy `text` to the system clipboard using an external clipboard tool that persists
-/// ownership after dmenu exits. Stdout and stderr are explicitly redirected to null so
-/// backgrounded clipboard daemons (like `xclip`) never keep `dmenu_run`'s stdout pipe open.
-pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
-    let candidates: &[(&str, &[&str])] = &[
-        ("xclip", &["-in", "-selection", "clipboard"]),
-        ("xsel", &["--clipboard", "--input"]),
-        ("wl-copy", &[]),
-    ];
-
-    let mut last_err = None;
-    for (prog, args) in candidates {
-        match try_copy_with(prog, args, text) {
-            Ok(()) => return Ok(()),
-            Err(err) => last_err = Some(format!("{}: {}", prog, err)),
-        }
-    }
-
-    Err(last_err
-        .unwrap_or_else(|| "no clipboard utility found (tried xclip, xsel, wl-copy)".to_owned()))
-}
-
-fn try_copy_with(prog: &str, args: &[&str], text: &str) -> Result<(), String> {
-    let mut child = Command::new(prog)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(e) = stdin.write_all(text.as_bytes()) {
-            let _ = child.wait();
-            return Err(e.to_string());
-        }
-    }
-
-    let status = child.wait().map_err(|e| e.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("exited with status {}", status))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env;
 
     const SAMPLE_RATES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <Cube>
@@ -703,7 +581,6 @@ mod tests {
     fn stateless_across_keystrokes() {
         let mut eval = NumbatEvaluator::new();
         assert_eq!(eval.eval("let x = 5"), EvalOutcome::None);
-        // `x` must not leak into subsequent evaluations
         assert_eq!(eval.eval("x + 1"), EvalOutcome::None);
         assert_eq!(eval.eval("let x = 5\nx * 2"), val("10"));
     }
@@ -779,32 +656,28 @@ mod tests {
     #[test]
     fn nonblocking_loading_then_wakes_and_evaluates() {
         let (release_tx, release_rx) = mpsc::channel::<()>();
-        let mut eval = NumbatEvaluator::with_custom_fetcher(None, move |_| {
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        let wake_cb: WakeCallback = Arc::new(move || {
+            let _ = wake_tx.send(());
+        });
+
+        let mut eval = NumbatEvaluator::with_custom_fetcher(None, Some(wake_cb), move |_| {
             let _ = release_rx.recv();
             Some(SAMPLE_RATES_XML.to_owned())
         });
 
-        // Must immediately return Loading without blocking.
         assert_eq!(eval.eval("2 CHF to VND"), EvalOutcome::Loading);
         assert!(eval.is_loading());
-        let wake_fd = eval.wake_fd().expect("expected wake pipe fd while loading");
 
-        // Non-currency expressions still evaluate immediately while rates load.
         assert_eq!(eval.eval("2 + 2"), val("4"));
         assert_eq!(eval.eval("50000 vnd to chf"), EvalOutcome::Loading);
 
-        // Release background fetcher and wait on wake_fd via poll(2).
         release_tx.send(()).unwrap();
-        let mut pfd = libc::pollfd {
-            fd: wake_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let polled = unsafe { libc::poll(&mut pfd, 1, 2000) };
-        assert_eq!(polled, 1, "wake_fd should become readable when fetch completes");
+        wake_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wake callback should fire when fetch completes");
         assert!(eval.poll_rates_ready());
         assert!(!eval.is_loading());
-        assert!(eval.wake_fd().is_none());
 
         assert_eq!(eval.eval("50000 vnd to chf"), val("2 CHF"));
         assert_eq!(eval.eval("2 CHF to VND"), val("50000 VND"));
@@ -819,16 +692,16 @@ mod tests {
         ));
         let _ = fs::remove_file(&tmp);
 
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
         let mut eval = NumbatEvaluator::with_rates_cache(Some(tmp.clone()));
+        eval.set_wake_callback(Arc::new(move || {
+            let _ = wake_tx.send(());
+        }));
+
         assert_eq!(eval.eval("3 USD to EUR"), EvalOutcome::Loading);
-        let wake_fd = eval.wake_fd().expect("expected wake_fd");
-        let mut pfd = libc::pollfd {
-            fd: wake_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let polled = unsafe { libc::poll(&mut pfd, 1, 10_000) };
-        assert_eq!(polled, 1, "timed out waiting for live rates fetch");
+        wake_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("timed out waiting for live rates fetch");
         assert!(eval.poll_rates_ready());
 
         match eval.eval("3 USD to EUR") {

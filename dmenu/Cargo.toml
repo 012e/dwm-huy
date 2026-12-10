@@ -2,8 +2,8 @@
 name = "dmenu"
 version = "5.5.3"
 authors = ["Shizcow <pohl.devin@gmail.com>"]
-edition = "2018"
-description = "Dynamic menu for X11 (ported from Shizcow/dmenu-rs)"
+edition = "2021"
+description = "Cross-platform dynamic menu for Linux (X11) and Windows (Win32)"
 license = "GPL-3.0-only"
 build = "build.rs"
 
@@ -12,22 +12,43 @@ name = "dmenu"
 path = "src/main.rs"
 
 [dependencies]
-attohttpc = { version = "0.27.0", default-features = false, features = ["tls-rustls-webpki-roots"] }
+attohttpc = { version = "0.27.0", default-features = false }
 clap = { version = "2.33.3", features = ["yaml"] }
+fontdb = { version = "0.24", default-features = false, features = ["std", "fs"] }
 itertools = "0.9"
 lazy_static = "1.4.0"
-libc = "0.2"
 nucleo-matcher = "0.3"
 numbat = { version = "1.24.0", default-features = false }
 regex = "1"
 rustc_version_runtime = "0.2.0"
-servo-fontconfig = "0.5.0"
+swash = "0.2"
 unicode-segmentation = "1.6.0"
 yaml-rust = "0.3"
+
+[target.'cfg(unix)'.dependencies]
+attohttpc = { version = "0.27.0", default-features = false, features = ["tls-rustls-webpki-roots"] }
+fontdb = { version = "0.24", default-features = false, features = ["std", "fs", "fontconfig"] }
+libc = "0.2"
 x11 = "2.18.2"
 
 [target.'cfg(target_os = "openbsd")'.dependencies]
 pledge = "0.4.0"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+attohttpc = { version = "0.27.0", default-features = false, features = ["tls-native"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [features]
 Xinerama = []

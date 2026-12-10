@@ -1,11 +1,10 @@
 use clap::{App, ArgMatches};
 use itertools::Itertools;
-use regex::RegexBuilder;
 use std::path::PathBuf;
 use yaml_rust::yaml::Yaml;
 
-use crate::config::{Clrs::*, Config, DefaultWidth, Schemes::*, WindowWidth};
-use crate::result::*;
+use crate::core::config::{Clrs::*, Config, DefaultWidth, Schemes::*, WindowWidth};
+use crate::core::result::{CompResult, Die};
 
 fn normalized_args() -> Vec<std::ffi::OsString> {
     let mut args = std::env::args_os();
@@ -50,8 +49,9 @@ lazy_static::lazy_static! {
             .expect("failed to load YAML file")
             .pop()
             .unwrap()
-        };
-    pub static ref CLAP_FLAGS: ArgMatches<'static> = App::from_yaml(&YAML).get_matches_from(normalized_args());
+    };
+    pub static ref CLAP_FLAGS: ArgMatches<'static> =
+        App::from_yaml(&YAML).get_matches_from(normalized_args());
 }
 
 pub fn validate(config: &mut Config) -> CompResult<()> {
@@ -63,31 +63,26 @@ pub fn validate(config: &mut Config) -> CompResult<()> {
     }
     if CLAP_FLAGS.occurrences_of("version") >= 2 {
         let plugins = option_env!("PLUGINS").unwrap_or("");
-        if plugins.len() == 0 {
+        if plugins.is_empty() {
             return Die::stdout(format!(
                 "dmenu-rs {}\n\
-					Compiled with rustc {}\n\
-					Compiled without plugins",
+                 Compiled with rustc {}\n\
+                 Compiled without plugins",
                 env!("CARGO_PKG_VERSION"),
                 rustc_version_runtime::version(),
             ));
         } else {
             return Die::stdout(format!(
                 "dmenu-rs {}\n\
-					Compiled with rustc {}\n\
-					Compiled with plugins:\n\
-					{}",
+                 Compiled with rustc {}\n\
+                 Compiled with plugins:\n\
+                 {}",
                 env!("CARGO_PKG_VERSION"),
                 rustc_version_runtime::version(),
-                plugins.split(" ").map(|p| format!("- {}", p)).join("\n"),
+                plugins.split(' ').map(|p| format!("- {}", p)).join("\n"),
             ));
         }
     }
-
-    let color_regex = RegexBuilder::new("^#([A-Fa-f0-9]{6}|[A-Fa-f0-9]{3})\0$")
-        .case_insensitive(true)
-        .build()
-        .map_err(|_| Die::Stderr("Could not build regex".to_owned()))?;
 
     // bottom / center
     if CLAP_FLAGS.occurrences_of("bottom") >= 1 {
@@ -108,19 +103,19 @@ pub fn validate(config: &mut Config) -> CompResult<()> {
 
     // border_width
     if let Some(bw) = CLAP_FLAGS.value_of("border_width") {
-        config.border_width = bw
-            .parse::<u32>()
-            .map_err(|_| Die::Stderr("--bw: Border width must be a non-negative integer".to_owned()))?;
+        config.border_width = bw.parse::<u32>().map_err(|_| {
+            Die::Stderr("--bw: Border width must be a non-negative integer".to_owned())
+        })?;
         config.border_width_explicit = true;
     }
 
     // fast
-    if CLAP_FLAGS.occurrences_of("fast") == 1 {
+    if CLAP_FLAGS.occurrences_of("fast") >= 1 {
         config.fast = true;
     }
 
     // insensitive
-    if CLAP_FLAGS.occurrences_of("insensitive") == 1 {
+    if CLAP_FLAGS.occurrences_of("insensitive") >= 1 {
         config.case_sensitive = false;
     }
 
@@ -128,14 +123,14 @@ pub fn validate(config: &mut Config) -> CompResult<()> {
     if let Some(lines) = CLAP_FLAGS.value_of("lines") {
         config.lines = lines
             .parse::<u32>()
-            .map_err(|_| Die::Stderr("-l: Lines must be a non-negaitve integer".to_owned()))?;
+            .map_err(|_| Die::Stderr("-l: Lines must be a non-negative integer".to_owned()))?;
     }
 
     // monitor
     if let Some(monitor) = CLAP_FLAGS.value_of("monitor") {
         config.mon = monitor
             .parse::<i32>()
-            .map_err(|_| Die::Stderr("-m: Monitor must be a non-negaitve integer".to_owned()))?;
+            .map_err(|_| Die::Stderr("-m: Monitor must be a non-negative integer".to_owned()))?;
     }
 
     // prompt
@@ -145,78 +140,31 @@ pub fn validate(config: &mut Config) -> CompResult<()> {
 
     // font
     if let Some(fonts) = CLAP_FLAGS.values_of("font") {
-        let default = config.fontstrings.pop().unwrap();
+        let fallback = config.fontstrings.clone();
         config.fontstrings = fonts.map(|f| f.to_string()).collect();
-        config.fontstrings.push(default);
+        config.fontstrings.extend(fallback);
     }
 
-    // color_normal_background
+    // colors
     if let Some(color) = CLAP_FLAGS.value_of("color_normal_background") {
-        let mut color = color.to_string();
-        color.push('\0');
-        color_regex.find_iter(&color).nth(0).ok_or(Die::Stderr(
-            "--nb: Color must be in hex format (#123456 or #123)".to_owned(),
-        ))?;
-        config.colors[SchemeNorm as usize][ColBg as usize][..color.len()]
-            .copy_from_slice(color.as_bytes());
+        config.set_color(SchemeNorm, ColBg, color, "--nb")?;
     }
-
-    // color_normal_foreground
     if let Some(color) = CLAP_FLAGS.value_of("color_normal_foreground") {
-        let mut color = color.to_string();
-        color.push('\0');
-        color_regex.find_iter(&color).nth(0).ok_or(Die::Stderr(
-            "--nf: Color must be in hex format (#123456 or #123)".to_owned(),
-        ))?;
-        config.colors[SchemeNorm as usize][ColFg as usize][..color.len()]
-            .copy_from_slice(color.as_bytes());
+        config.set_color(SchemeNorm, ColFg, color, "--nf")?;
     }
-
-    // color_selected_background
     if let Some(color) = CLAP_FLAGS.value_of("color_selected_background") {
-        let mut color = color.to_string();
-        color.push('\0');
-        color_regex.find_iter(&color).nth(0).ok_or(Die::Stderr(
-            "--sb: Color must be in hex format (#123456 or #123)".to_owned(),
-        ))?;
-        config.colors[SchemeSel as usize][ColBg as usize][..color.len()]
-            .copy_from_slice(color.as_bytes());
+        config.set_color(SchemeSel, ColBg, color, "--sb")?;
         // Follow selected background for border color unless --bc is explicitly passed
-        config.colors[SchemeBorder as usize][ColBg as usize][..color.len()]
-            .copy_from_slice(color.as_bytes());
+        config.set_color(SchemeBorder, ColBg, color, "--sb")?;
     }
-
-    // color_border
     if let Some(color) = CLAP_FLAGS.value_of("color_border") {
-        let mut color = color.to_string();
-        color.push('\0');
-        color_regex.find_iter(&color).nth(0).ok_or(Die::Stderr(
-            "--bc: Color must be in hex format (#123456 or #123)".to_owned(),
-        ))?;
-        config.colors[SchemeBorder as usize][ColBg as usize][..color.len()]
-            .copy_from_slice(color.as_bytes());
+        config.set_color(SchemeBorder, ColBg, color, "--bc")?;
     }
-
-    // color_separator
     if let Some(color) = CLAP_FLAGS.value_of("color_separator") {
-        let mut color = color.to_string();
-        color.push('\0');
-        color_regex.find_iter(&color).nth(0).ok_or(Die::Stderr(
-            "--sc: Color must be in hex format (#123456 or #123)".to_owned(),
-        ))?;
-        config.colors[SchemeBorder as usize][ColFg as usize][..color.len()]
-            .copy_from_slice(color.as_bytes());
+        config.set_color(SchemeBorder, ColFg, color, "--sc")?;
     }
-
-    // color_selected_foreground
     if let Some(color) = CLAP_FLAGS.value_of("color_selected_foreground") {
-        let mut color = color.to_string();
-        color.push('\0');
-        color_regex.find_iter(&color).nth(0).ok_or(Die::Stderr(
-            "--sf: Color must be in hex format (#123456 or #123)".to_owned(),
-        ))?;
-        config.colors[SchemeSel as usize][ColFg as usize][..color.len()]
-            .copy_from_slice(color.as_bytes());
+        config.set_color(SchemeSel, ColFg, color, "--sf")?;
     }
 
     // window
@@ -227,7 +175,7 @@ pub fn validate(config: &mut Config) -> CompResult<()> {
     }
 
     // nostdin
-    if CLAP_FLAGS.occurrences_of("nostdin") == 1 {
+    if CLAP_FLAGS.occurrences_of("nostdin") >= 1 {
         config.nostdin = true;
     }
 
@@ -235,47 +183,52 @@ pub fn validate(config: &mut Config) -> CompResult<()> {
     if let Some(history) = CLAP_FLAGS.value_of("history") {
         config.history_file = Some(PathBuf::from(history));
     }
-
-    // no_history
     if CLAP_FLAGS.occurrences_of("no_history") >= 1 {
         config.history_enabled = false;
     }
 
-    // no_numbat
+    // numbat
     if CLAP_FLAGS.occurrences_of("no_numbat") >= 1 {
         config.numbat_enabled = false;
+    }
+
+    // daemon / once / winkey
+    if CLAP_FLAGS.occurrences_of("daemon") >= 1 {
+        config.daemon_mode = Some(true);
+    }
+    if CLAP_FLAGS.occurrences_of("once") >= 1 {
+        config.daemon_mode = Some(false);
+    }
+    if CLAP_FLAGS.occurrences_of("no_winkey") >= 1 {
+        config.grab_winkey = false;
     }
 
     // render_minheight
     if let Some(minheight) = CLAP_FLAGS.value_of("render_minheight") {
         config.render_minheight = minheight.parse::<u32>().map_err(|_| {
-            Die::Stderr(
-                "--render_minheight: Height must be an integet number of \
-				  pixels"
-                    .to_owned(),
-            )
+            Die::Stderr("--render_minheight: Height must be an integer number of pixels".to_owned())
         })?;
     }
 
     // render_overrun
-    if CLAP_FLAGS.occurrences_of("render_overrun") == 1 {
+    if CLAP_FLAGS.occurrences_of("render_overrun") >= 1 {
         config.render_overrun = true;
         config.render_flex = true;
     }
 
     // render_flex
-    if CLAP_FLAGS.occurrences_of("render_flex") == 1 {
+    if CLAP_FLAGS.occurrences_of("render_flex") >= 1 {
         config.render_flex = true;
     }
 
     // render_rightalign
-    if CLAP_FLAGS.occurrences_of("render_rightalign") == 1 {
+    if CLAP_FLAGS.occurrences_of("render_rightalign") >= 1 {
         config.render_rightalign = true;
     }
 
     // render_default_width
     if let Some(arg) = CLAP_FLAGS.value_of("render_default_width") {
-        if !arg.contains("=") {
+        if !arg.contains('=') {
             config.render_default_width = match arg {
                 "min" => DefaultWidth::Min,
                 "items" => DefaultWidth::Items,
@@ -283,23 +236,19 @@ pub fn validate(config: &mut Config) -> CompResult<()> {
                     config.render_rightalign = true;
                     DefaultWidth::Max
                 }
-                _ => return Die::stderr("--render_default_width: invalid arguement".to_owned()),
+                _ => return Die::stderr("--render_default_width: invalid argument".to_owned()),
             }
         } else {
-            let vec: Vec<&str> = arg.split("=").collect();
-            if vec.len() != 2 || (vec.len() > 0 && vec[0] != "custom") {
+            let vec: Vec<&str> = arg.split('=').collect();
+            if vec.len() != 2 || vec[0] != "custom" {
                 return Die::stderr(
-                    "Incorrect format for --render_default_width, \
-				    see help for details"
-                        .to_owned(),
+                    "Incorrect format for --render_default_width, see help for details".to_owned(),
                 );
             }
             let width = vec[1].parse::<u8>();
             if width.is_err() || *width.as_ref().unwrap() > 100 {
                 return Die::stderr(
-                    "--render_default_width: custom width \
-				      must be a positive integer"
-                        .to_owned(),
+                    "--render_default_width: custom width must be a positive integer".to_owned(),
                 );
             }
             config.render_default_width = DefaultWidth::Custom(width.unwrap());
@@ -342,7 +291,10 @@ mod tests {
     #[test]
     fn parse_window_width_accepts_percent_and_pixels() {
         assert_eq!(parse_window_width("20%").unwrap(), WindowWidth::Percent(20));
-        assert_eq!(parse_window_width("100%").unwrap(), WindowWidth::Percent(100));
+        assert_eq!(
+            parse_window_width("100%").unwrap(),
+            WindowWidth::Percent(100)
+        );
         assert_eq!(parse_window_width("400").unwrap(), WindowWidth::Pixels(400));
         assert!(parse_window_width("0%").is_err());
         assert!(parse_window_width("101%").is_err());
