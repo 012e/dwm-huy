@@ -5,8 +5,9 @@ use unicode_segmentation::UnicodeSegmentation;
 use x11::xlib::{
     ControlMask, CurrentTime, DestroyNotify, Expose, False, FocusIn, KeyPress, Mod1Mask,
     SelectionNotify, ShiftMask, VisibilityNotify, VisibilityUnobscured, XA_PRIMARY,
-    XConvertSelection, XEvent, XFilterEvent, XFree, XGetWindowProperty, XInternAtom, XKeyEvent,
-    XLookupBoth, XLookupChars, XLookupKeySym, XNextEvent, XRaiseWindow, XmbLookupString,
+    XConnectionNumber, XConvertSelection, XEvent, XFilterEvent, XFree, XGetWindowProperty,
+    XInternAtom, XKeyEvent, XLookupBoth, XLookupChars, XLookupKeySym, XNextEvent, XPending,
+    XRaiseWindow, XmbLookupString,
 };
 
 use crate::drw::Drw;
@@ -19,8 +20,45 @@ impl Drw {
     pub fn run(&mut self) -> CompResult<()> {
         unsafe {
             let utf8 = XInternAtom(self.dpy, "UTF8_STRING\0".as_ptr() as *mut c_char, False);
+            let xfd = XConnectionNumber(self.dpy);
             let mut ev: XEvent = MaybeUninit::uninit().assume_init();
-            while XNextEvent(self.dpy, &mut ev) == 0 {
+            loop {
+                if self.numbat.poll_rates_ready() {
+                    self.draw()?;
+                }
+
+                if let Some(wake_fd) = self.numbat.wake_fd() {
+                    if XPending(self.dpy) == 0 {
+                        let mut fds = [
+                            libc::pollfd {
+                                fd: xfd,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                            libc::pollfd {
+                                fd: wake_fd,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                        ];
+                        let ret = libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1);
+                        if ret < 0 {
+                            continue;
+                        }
+                        if (fds[1].revents & (libc::POLLIN | libc::POLLHUP)) != 0
+                            && self.numbat.poll_rates_ready()
+                        {
+                            self.draw()?;
+                        }
+                        if XPending(self.dpy) == 0 {
+                            continue;
+                        }
+                    }
+                }
+
+                if XNextEvent(self.dpy, &mut ev) != 0 {
+                    break;
+                }
                 if XFilterEvent(&mut ev, self.pseudo_globals.win) != 0 {
                     continue;
                 }
@@ -290,6 +328,7 @@ impl Drw {
                         self.input = match &selected.kind {
                             ItemKind::Normal => selected.text.clone(),
                             ItemKind::Numbat(value) => value.clone(),
+                            ItemKind::NumbatLoading => return Ok(false),
                         };
                         self.pseudo_globals.cursor = self.input.graphemes(true).count();
                         self.items.as_mut().unwrap().curr = 0;

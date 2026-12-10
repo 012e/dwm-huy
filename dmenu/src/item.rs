@@ -24,6 +24,7 @@ pub use Direction::*;
 pub enum ItemKind {
     Normal,
     Numbat(String),
+    NumbatLoading,
 }
 
 #[derive(Debug, Clone)]
@@ -53,13 +54,23 @@ impl Item {
             kind: ItemKind::Numbat(value),
         })
     }
+    pub fn numbat_loading(drw: &mut Drw) -> CompResult<Self> {
+        let display = "= loading...".to_owned();
+        Ok(Self {
+            out: false,
+            width: drw.textw(Other(&display))?,
+            text: display,
+            kind: ItemKind::NumbatLoading,
+        })
+    }
     pub fn draw(&self, x: c_int, y: c_int, w: c_int, drw: &mut Drw) -> CompResult<c_int> {
+        let lpad = drw.hpad();
         drw.text(
             x,
             y,
             w as u32,
             drw.pseudo_globals.bh as u32,
-            drw.pseudo_globals.lrpad as u32 / 2,
+            lpad,
             Other(&self.text),
             false,
         )
@@ -130,6 +141,25 @@ pub struct Items {
     pub data: Vec<Item>,
     pub cached_partitions: Vec<Partition>, // seperated into screens
     pub curr: usize,
+    pub scroll_offset: usize,
+}
+
+pub fn compute_scroll_offset(
+    scroll_offset: usize,
+    curr: usize,
+    visible_lines: usize,
+    total_matches: usize,
+) -> usize {
+    if visible_lines == 0 || total_matches <= visible_lines {
+        return 0;
+    }
+    let mut offset = scroll_offset.min(total_matches - visible_lines);
+    if curr < offset {
+        offset = curr;
+    } else if curr >= offset + visible_lines {
+        offset = curr + 1 - visible_lines;
+    }
+    offset
 }
 
 impl Items {
@@ -138,6 +168,7 @@ impl Items {
             data,
             cached_partitions: Vec::new(),
             curr: 0,
+            scroll_offset: 0,
         }
     }
     pub fn match_len(&self) -> usize {
@@ -211,6 +242,7 @@ impl Items {
         if matched_partitions.len() == 0 {
             let items = drw.items.as_mut().unwrap();
             items.curr = 0;
+            items.scroll_offset = 0;
             items.cached_partitions = matched_partitions;
             return Ok(false); // nothing to draw
         }
@@ -223,17 +255,49 @@ impl Items {
             }
         }
 
+        if let Vertical = direction {
+            let visible_lines = drw.config.lines as usize;
+            let (curr, scroll_offset) = {
+                let items = drw.items.as_mut().unwrap();
+                items.scroll_offset = compute_scroll_offset(
+                    items.scroll_offset,
+                    items.curr,
+                    visible_lines,
+                    total_matches,
+                );
+                (items.curr, items.scroll_offset)
+            };
+
+            let mut coord = drw.pseudo_globals.list_y;
+            let row_step = (drw.pseudo_globals.bh + drw.config.item_spacing) as c_int;
+            for (abs_idx, item) in matched_partitions
+                .iter()
+                .flat_map(|p| p.data.iter())
+                .enumerate()
+                .skip(scroll_offset)
+                .take(visible_lines)
+            {
+                if abs_idx == curr {
+                    drw.setscheme(SchemeSel);
+                } else if item.out {
+                    drw.setscheme(SchemeOut);
+                } else {
+                    drw.setscheme(SchemeNorm);
+                }
+                item.draw(0, coord, drw.w, drw)?;
+                coord += row_step;
+            }
+
+            drw.items.as_mut().unwrap().cached_partitions = matched_partitions;
+            return Ok(true);
+        }
+
         let (partition_i, partition) = Partition::decompose(&matched_partitions, drw);
 
-        let mut coord = match direction {
-            Horizontal => {
-                if drw.config.render_rightalign {
-                    matched_partitions[partition].leftover
-                } else {
-                    0
-                }
-            }
-            Vertical => drw.pseudo_globals.bh as c_int,
+        let mut coord = if drw.config.render_rightalign {
+            matched_partitions[partition].leftover
+        } else {
+            0
         };
 
         if let Horizontal = direction {
@@ -411,5 +475,23 @@ impl Drw {
     #[inline(always)]
     pub fn get_items_mut(&mut self) -> &mut Vec<Item> {
         &mut self.items.as_mut().unwrap().data
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_scroll_offset;
+
+    #[test]
+    fn sliding_window_scrolls_one_line_at_a_time() {
+        // 7 visible lines, 20 total items
+        assert_eq!(compute_scroll_offset(0, 0, 7, 20), 0);
+        assert_eq!(compute_scroll_offset(0, 6, 7, 20), 0);
+        assert_eq!(compute_scroll_offset(0, 7, 7, 20), 1);
+        assert_eq!(compute_scroll_offset(1, 8, 7, 20), 2);
+        assert_eq!(compute_scroll_offset(2, 2, 7, 20), 2);
+        assert_eq!(compute_scroll_offset(2, 1, 7, 20), 1);
+        // Clamps when list shrinks
+        assert_eq!(compute_scroll_offset(10, 3, 7, 5), 0);
     }
 }

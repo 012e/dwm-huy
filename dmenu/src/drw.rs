@@ -57,6 +57,15 @@ pub struct Drw {
 }
 
 impl Drw {
+    #[inline]
+    pub fn hpad(&self) -> u32 {
+        if self.config.lines > 0 {
+            5
+        } else {
+            (self.pseudo_globals.lrpad / 2).max(0) as u32
+        }
+    }
+
     pub fn fontset_getwidth(&mut self, text: TextOption) -> CompResult<c_int> {
         if self.fonts.len() == 0 {
             Ok(0)
@@ -107,7 +116,7 @@ impl Drw {
                     XDefaultColormap(self.dpy, self.screen),
                 );
                 x += lpad as c_int;
-                w -= lpad;
+                w = w.saturating_sub(lpad);
             }
 
             let mut slice_start = 0;
@@ -199,7 +208,7 @@ impl Drw {
                 cur_font,
             ));
 
-            let padded_width = w - self.pseudo_globals.lrpad as u32 / 2;
+            let padded_width = w.saturating_sub(self.hpad());
             spool.elipsate(&self, padded_width);
             while render && spool.width(&self) > padded_width {
                 spool.elipse_pop();
@@ -252,7 +261,7 @@ impl Drw {
                 );
             }
             *x += substr_width as i32;
-            *w -= substr_width;
+            *w = w.saturating_sub(substr_width);
         }
     }
 
@@ -272,8 +281,31 @@ impl Drw {
 
     pub fn draw(&mut self) -> CompResult<()> {
         // drawmenu
+        let vertical = self.config.lines > 0;
+        let input_h = if vertical {
+            self.pseudo_globals.input_h
+        } else {
+            self.pseudo_globals.bh
+        };
+        let lpad = self.hpad();
+        let prompt_gap = if vertical {
+            let font_h = self
+                .fonts
+                .iter()
+                .map(|f| f.height)
+                .max()
+                .unwrap_or(16);
+            ((font_h as f32 * 0.3).round() as u32).max(lpad)
+        } else {
+            lpad
+        };
+
         self.pseudo_globals.promptw = if self.config.prompt.len() != 0 {
-            self.textw(Prompt)?
+            if vertical {
+                self.fontset_getwidth(Prompt)? + (lpad + prompt_gap) as c_int
+            } else {
+                self.textw(Prompt)?
+            }
         } else {
             0
         };
@@ -284,24 +316,36 @@ impl Drw {
         let mut x = 0;
 
         if self.config.prompt.len() > 0 {
-            // draw prompt
-            self.setscheme(SchemeSel);
+            // draw prompt: normal colors in vertical/rofi mode, highlighted in classic horizontal mode
+            self.setscheme(if vertical { SchemeNorm } else { SchemeSel });
             x = self
                 .text(
                     x,
                     0,
                     self.pseudo_globals.promptw as c_uint,
-                    self.pseudo_globals.bh as u32,
-                    self.pseudo_globals.lrpad as u32 / 2,
+                    input_h,
+                    lpad,
                     Prompt,
                     false,
                 )?
                 .0;
         }
 
+        if vertical && self.config.separator_height > 0 {
+            self.setscheme(SchemeBorder);
+            self.rect(
+                0,
+                input_h as c_int,
+                self.w as u32,
+                self.config.separator_height,
+                true,
+                false,
+            );
+        }
+
         let matches = Items::draw(
             self,
-            if self.config.lines > 0 {
+            if vertical {
                 Vertical
             } else {
                 Horizontal
@@ -310,28 +354,33 @@ impl Drw {
 
         /* draw input field */
         let w =
-            if self.config.lines > 0 || self.items.as_mut().unwrap().match_len() == 0 || !matches {
-                self.w - x
+            if vertical || self.items.as_mut().unwrap().match_len() == 0 || !matches {
+                (self.w - x).max(0)
             } else {
                 if self.config.render_overrun {
-                    self.textw(Input)?.min(self.w - x)
+                    self.textw(Input)?.min((self.w - x).max(0))
                 } else {
                     self.pseudo_globals.inputw
                 }
             };
+        let input_lpad = if vertical && self.config.prompt.len() > 0 {
+            0
+        } else {
+            lpad
+        };
         self.setscheme(SchemeNorm);
         let truncated = self
             .text(
                 x,
                 0,
                 w as c_uint,
-                self.pseudo_globals.bh as c_uint,
-                self.pseudo_globals.lrpad as c_uint / 2,
+                input_h,
+                input_lpad,
                 Input,
                 false,
             )?
             .1
-            .map(|u| u + self.pseudo_globals.lrpad / 2);
+            .map(|u| u + input_lpad as i32);
         let inputw = self.textw(Input)?;
         let otherw = self.textw(Other(
             &self
@@ -341,16 +390,16 @@ impl Drw {
                 .join(""),
         ))?;
 
-        let curpos: c_int = inputw - otherw + self.pseudo_globals.lrpad / 2 - 1;
+        let curpos: c_int = inputw - otherw + input_lpad as c_int - if input_lpad > 0 { 1 } else { 0 };
 
-        if curpos < truncated.unwrap_or(w - self.pseudo_globals.lrpad / 2) {
+        if curpos < truncated.unwrap_or(w - lpad as c_int) {
             self.setscheme(SchemeNorm);
             let tallest_font = self.fonts.iter().map(|f| f.height).max().unwrap();
             self.rect(
                 x + curpos,
-                (self.pseudo_globals.bh - tallest_font) as i32 / 2 + 2,
+                (input_h.saturating_sub(tallest_font)) as i32 / 2 + 2,
                 2,
-                tallest_font - 4,
+                tallest_font.saturating_sub(4).max(1),
                 true,
                 false,
             );

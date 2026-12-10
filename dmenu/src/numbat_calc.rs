@@ -3,9 +3,12 @@ use std::env;
 use std::fmt;
 use std::fs;
 use std::io::Write;
+use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::OnceLock;
+use std::thread;
 use std::time::{Duration, SystemTime};
 
 use numbat::module_importer::{BuiltinModuleImporter, ModuleImporter};
@@ -32,12 +35,80 @@ unit vietnamese_dong: Money = EUR / exchange_rate("VND")
 static CURRENCY_IDENTIFIERS: OnceLock<HashSet<String>> = OnceLock::new();
 static EXCHANGE_RATES_READY: OnceLock<bool> = OnceLock::new();
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EvalOutcome {
+    Value(String),
+    Loading,
+    None,
+}
+
+struct WakeReadFd(RawFd);
+
+impl Drop for WakeReadFd {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.0);
+        }
+    }
+}
+
+struct WakeWriteFd(RawFd);
+
+impl WakeWriteFd {
+    fn signal(&self) {
+        let byte: u8 = 1;
+        unsafe {
+            let _ = libc::write(self.0, &byte as *const u8 as *const libc::c_void, 1);
+        }
+    }
+}
+
+impl Drop for WakeWriteFd {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.0);
+        }
+    }
+}
+
+fn create_wake_pipe() -> Option<(WakeReadFd, WakeWriteFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    for &fd in &fds {
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+            let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+            if fd_flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+    Some((WakeReadFd(fds[0]), WakeWriteFd(fds[1])))
+}
+
+enum CurrencyState {
+    Idle,
+    Loading {
+        rx: Receiver<Option<String>>,
+        wake_read: Option<WakeReadFd>,
+    },
+    Ready,
+}
+
+type FetchFn = Box<dyn FnOnce(Option<PathBuf>) -> Option<String> + Send>;
+
 pub struct NumbatEvaluator {
     base_ctx: Option<Context>,
-    currencies_attempted: bool,
+    currency_state: CurrencyState,
     rates_cache_path: Option<PathBuf>,
+    custom_fetcher: Option<FetchFn>,
     last_input: Option<String>,
-    last_result: Option<String>,
+    last_outcome: EvalOutcome,
 }
 
 impl Default for NumbatEvaluator {
@@ -50,7 +121,7 @@ impl fmt::Debug for NumbatEvaluator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NumbatEvaluator")
             .field("initialized", &self.base_ctx.is_some())
-            .field("currencies_attempted", &self.currencies_attempted)
+            .field("loading", &self.is_loading())
             .finish()
     }
 }
@@ -63,35 +134,89 @@ impl NumbatEvaluator {
     pub fn with_rates_cache(rates_cache_path: Option<PathBuf>) -> Self {
         Self {
             base_ctx: None,
-            currencies_attempted: false,
+            currency_state: CurrencyState::Idle,
             rates_cache_path,
+            custom_fetcher: None,
             last_input: None,
-            last_result: None,
+            last_outcome: EvalOutcome::None,
         }
     }
 
-    /// Evaluate `input` as a Numbat expression when valid, returning a formatted result string.
+    #[cfg(test)]
+    fn with_custom_fetcher<F>(rates_cache_path: Option<PathBuf>, fetcher: F) -> Self
+    where
+        F: FnOnce(Option<PathBuf>) -> Option<String> + Send + 'static,
+    {
+        Self {
+            base_ctx: None,
+            currency_state: CurrencyState::Idle,
+            rates_cache_path,
+            custom_fetcher: Some(Box::new(fetcher)),
+            last_input: None,
+            last_outcome: EvalOutcome::None,
+        }
+    }
+
+    pub fn is_loading(&self) -> bool {
+        matches!(self.currency_state, CurrencyState::Loading { .. })
+    }
+
+    /// File descriptor that becomes readable when an in-flight background rate fetch completes.
+    pub fn wake_fd(&self) -> Option<RawFd> {
+        match &self.currency_state {
+            CurrencyState::Loading { wake_read, .. } => wake_read.as_ref().map(|w| w.0),
+            _ => None,
+        }
+    }
+
+    /// Check if an in-flight background currency fetch has completed, installing rates into the
+    /// context without blocking. Returns `true` if state transitioned and the UI should redraw.
+    pub fn poll_rates_ready(&mut self) -> bool {
+        let fetched = match &self.currency_state {
+            CurrencyState::Loading { rx, .. } => match rx.try_recv() {
+                Ok(xml) => Some(xml),
+                Err(TryRecvError::Disconnected) => Some(None),
+                Err(TryRecvError::Empty) => None,
+            },
+            _ => None,
+        };
+
+        let xml_opt = match fetched {
+            Some(v) => v,
+            None => return false,
+        };
+
+        let _ = xml_opt.map(|xml| self.install_rates_xml(&xml));
+        self.currency_state = CurrencyState::Ready;
+        // Invalidate cached input so the next draw re-evaluates with loaded currencies.
+        self.last_input = None;
+        self.last_outcome = EvalOutcome::None;
+        true
+    }
+
+    /// Evaluate `input` as a Numbat expression without blocking on network I/O.
     ///
-    /// Lazily initializes the Numbat prelude on first non-empty call so startup has zero cost,
-    /// loads currency exchange rates on demand (cached on disk for 24h), caches the last input
-    /// to avoid re-evaluating on redraws, and evaluates against a fresh clone of the base
-    /// context so partial keystrokes never pollute state.
-    pub fn eval(&mut self, input: &str) -> Option<String> {
+    /// Lazily initializes the Numbat prelude on first non-empty call, loads cached currency
+    /// rates synchronously when fresh on disk, or spawns a background fetch returning
+    /// `EvalOutcome::Loading` when rates must be fetched over the network.
+    pub fn eval(&mut self, input: &str) -> EvalOutcome {
+        self.poll_rates_ready();
+
         let trimmed = input.trim();
         if trimmed.is_empty() {
-            return None;
+            return EvalOutcome::None;
         }
 
         if let Some(last) = &self.last_input {
             if last == trimmed {
-                return self.last_result.clone();
+                return self.last_outcome.clone();
             }
         }
 
-        let result = self.eval_uncached(trimmed);
+        let outcome = self.eval_uncached(trimmed);
         self.last_input = Some(trimmed.to_owned());
-        self.last_result = result.clone();
-        result
+        self.last_outcome = outcome.clone();
+        outcome
     }
 
     fn ensure_context(&mut self) -> &mut Context {
@@ -103,46 +228,83 @@ impl NumbatEvaluator {
         })
     }
 
-    fn eval_uncached(&mut self, input: &str) -> Option<String> {
+    fn eval_uncached(&mut self, input: &str) -> EvalOutcome {
         let mut ctx = self.ensure_context().clone();
         let mut settings = silent_settings();
 
         match ctx.interpret_with_settings(&mut settings, input, CodeSource::Text) {
-            Ok((_, result)) => format_result(&result),
+            Ok((_, result)) => match format_result(&result) {
+                Some(s) => EvalOutcome::Value(s),
+                None => EvalOutcome::None,
+            },
             Err(err) => {
-                if !self.currencies_attempted && is_unknown_currency_error(&err) {
-                    self.currencies_attempted = true;
-                    if self.try_load_currencies() {
-                        let mut retry_ctx = self.ensure_context().clone();
-                        let mut retry_settings = silent_settings();
-                        if let Ok((_, result)) = retry_ctx.interpret_with_settings(
-                            &mut retry_settings,
-                            input,
-                            CodeSource::Text,
-                        ) {
-                            return format_result(&result);
-                        }
-                    }
+                if !is_unknown_currency_error(&err) {
+                    return EvalOutcome::None;
                 }
-                None
+
+                match &self.currency_state {
+                    CurrencyState::Idle => {
+                        // Fast non-blocking path: fresh disk cache or rates already set in process.
+                        if self.custom_fetcher.is_none() {
+                            if let Some(xml) = self.read_fresh_cached_xml() {
+                                let ok = self.install_rates_xml(&xml);
+                                self.currency_state = CurrencyState::Ready;
+                                if ok {
+                                    return self.eval_after_currencies_loaded(input);
+                                }
+                                return EvalOutcome::None;
+                            }
+                            if let Some(&already_ready) = EXCHANGE_RATES_READY.get() {
+                                let ok = already_ready && self.load_currency_modules_into_ctx();
+                                self.currency_state = CurrencyState::Ready;
+                                if ok {
+                                    return self.eval_after_currencies_loaded(input);
+                                }
+                                return EvalOutcome::None;
+                            }
+                        }
+
+                        // Cold / stale cache: fetch in background thread so UI never blocks.
+                        self.start_background_rates_fetch();
+                        EvalOutcome::Loading
+                    }
+                    CurrencyState::Loading { .. } => EvalOutcome::Loading,
+                    CurrencyState::Ready => EvalOutcome::None,
+                }
             }
         }
     }
 
-    fn try_load_currencies(&mut self) -> bool {
-        let cache_path = self.rates_cache_path.clone();
-        let ready = *EXCHANGE_RATES_READY.get_or_init(|| {
-            if let Some(xml) = load_or_fetch_exchange_rates_xml(cache_path.as_deref()) {
-                Context::set_exchange_rates(&xml);
-                true
-            } else {
-                false
-            }
-        });
-        if !ready {
-            return false;
+    fn eval_after_currencies_loaded(&mut self, input: &str) -> EvalOutcome {
+        let mut retry_ctx = self.ensure_context().clone();
+        let mut retry_settings = silent_settings();
+        match retry_ctx.interpret_with_settings(&mut retry_settings, input, CodeSource::Text) {
+            Ok((_, result)) => match format_result(&result) {
+                Some(s) => EvalOutcome::Value(s),
+                None => EvalOutcome::None,
+            },
+            Err(_) => EvalOutcome::None,
         }
+    }
 
+    fn read_fresh_cached_xml(&self) -> Option<String> {
+        let path = self.rates_cache_path.as_deref()?;
+        if is_cache_fresh(path) {
+            read_cached_xml(path)
+        } else {
+            None
+        }
+    }
+
+    fn install_rates_xml(&mut self, xml: &str) -> bool {
+        let ready = *EXCHANGE_RATES_READY.get_or_init(|| {
+            Context::set_exchange_rates(xml);
+            true
+        });
+        ready && self.load_currency_modules_into_ctx()
+    }
+
+    fn load_currency_modules_into_ctx(&mut self) -> bool {
         let ctx = self.ensure_context();
         let mut settings = silent_settings();
         if ctx
@@ -157,6 +319,29 @@ impl NumbatEvaluator {
             CodeSource::Internal,
         );
         true
+    }
+
+    fn start_background_rates_fetch(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        let (wake_read, wake_write) = match create_wake_pipe() {
+            Some((r, w)) => (Some(r), Some(w)),
+            None => (None, None),
+        };
+        let cache_path = self.rates_cache_path.clone();
+        let custom_fetcher = self.custom_fetcher.take();
+
+        thread::spawn(move || {
+            let xml = match custom_fetcher {
+                Some(f) => f(cache_path),
+                None => fetch_and_cache_or_stale_xml(cache_path.as_deref()),
+            };
+            let _ = tx.send(xml);
+            if let Some(writer) = wake_write {
+                writer.signal();
+            }
+        });
+
+        self.currency_state = CurrencyState::Loading { rx, wake_read };
     }
 }
 
@@ -338,15 +523,7 @@ fn fetch_exchange_rates_xml() -> Option<String> {
     None
 }
 
-fn load_or_fetch_exchange_rates_xml(cache_path: Option<&Path>) -> Option<String> {
-    if let Some(path) = cache_path {
-        if is_cache_fresh(path) {
-            if let Some(xml) = read_cached_xml(path) {
-                return Some(xml);
-            }
-        }
-    }
-
+fn fetch_and_cache_or_stale_xml(cache_path: Option<&Path>) -> Option<String> {
     if let Some(xml) = fetch_exchange_rates_xml() {
         if let Some(path) = cache_path {
             write_cached_xml(path, &xml);
@@ -478,67 +655,73 @@ mod tests {
   <Cube currency="ZAR" rate="20.0"/>
 </Cube>"#;
 
+    fn val(s: &str) -> EvalOutcome {
+        EvalOutcome::Value(s.to_owned())
+    }
+
     #[test]
     fn evaluates_basic_arithmetic() {
         let mut eval = NumbatEvaluator::new();
-        assert_eq!(eval.eval("2 + 2").as_deref(), Some("4"));
-        assert_eq!(eval.eval("(10 + 5) * 3").as_deref(), Some("45"));
-        assert_eq!(eval.eval("2^10").as_deref(), Some("1024"));
-        assert_eq!(eval.eval("1000 * 1000").as_deref(), Some("1000000"));
+        assert_eq!(eval.eval("2 + 2"), val("4"));
+        assert_eq!(eval.eval("(10 + 5) * 3"), val("45"));
+        assert_eq!(eval.eval("2^10"), val("1024"));
+        assert_eq!(eval.eval("1000 * 1000"), val("1000000"));
     }
 
     #[test]
     fn evaluates_units_and_conversions() {
         let mut eval = NumbatEvaluator::new();
-        assert_eq!(eval.eval("100 cm to m").as_deref(), Some("1 m"));
-        assert_eq!(eval.eval("1 hour to s").as_deref(), Some("3600 s"));
-        assert_eq!(eval.eval("1024 MiB to GiB").as_deref(), Some("1 GiB"));
+        assert_eq!(eval.eval("100 cm to m"), val("1 m"));
+        assert_eq!(eval.eval("1 hour to s"), val("3600 s"));
+        assert_eq!(eval.eval("1024 MiB to GiB"), val("1 GiB"));
     }
 
     #[test]
     fn evaluates_functions_and_base_conversions() {
         let mut eval = NumbatEvaluator::new();
-        assert_eq!(eval.eval("sin(pi / 2)").as_deref(), Some("1"));
-        assert_eq!(eval.eval("hex(255)").as_deref(), Some("0xff"));
-        assert_eq!(eval.eval("bin(10)").as_deref(), Some("0b1010"));
+        assert_eq!(eval.eval("sin(pi / 2)"), val("1"));
+        assert_eq!(eval.eval("hex(255)"), val("0xff"));
+        assert_eq!(eval.eval("bin(10)"), val("0b1010"));
     }
 
     #[test]
     fn returns_none_for_unparsable_or_non_value_inputs() {
         let mut eval = NumbatEvaluator::new();
-        assert_eq!(eval.eval(""), None);
-        assert_eq!(eval.eval("   "), None);
-        assert_eq!(eval.eval("firefox"), None);
-        assert!(!eval.currencies_attempted);
-        assert_eq!(eval.eval("2 +"), None);
-        assert_eq!(eval.eval("1 / 0"), None);
-        assert_eq!(eval.eval("# comment"), None);
-        assert_eq!(eval.eval("let x = 5"), None);
-        assert_eq!(eval.eval("sin"), None);
-        assert_eq!(eval.eval("now"), None);
+        assert_eq!(eval.eval(""), EvalOutcome::None);
+        assert_eq!(eval.eval("   "), EvalOutcome::None);
+        assert_eq!(eval.eval("firefox"), EvalOutcome::None);
+        assert!(!eval.is_loading());
+        assert_eq!(eval.eval("2 +"), EvalOutcome::None);
+        assert_eq!(eval.eval("1 / 0"), EvalOutcome::None);
+        assert_eq!(eval.eval("# comment"), EvalOutcome::None);
+        assert_eq!(eval.eval("let x = 5"), EvalOutcome::None);
+        assert_eq!(eval.eval("sin"), EvalOutcome::None);
+        assert_eq!(eval.eval("now"), EvalOutcome::None);
     }
 
     #[test]
     fn stateless_across_keystrokes() {
         let mut eval = NumbatEvaluator::new();
-        assert_eq!(eval.eval("let x = 5"), None);
+        assert_eq!(eval.eval("let x = 5"), EvalOutcome::None);
         // `x` must not leak into subsequent evaluations
-        assert_eq!(eval.eval("x + 1"), None);
-        assert_eq!(eval.eval("let x = 5\nx * 2").as_deref(), Some("10"));
+        assert_eq!(eval.eval("x + 1"), EvalOutcome::None);
+        assert_eq!(eval.eval("let x = 5\nx * 2"), val("10"));
     }
 
     #[test]
     fn caches_repeated_identical_inputs() {
         let mut eval = NumbatEvaluator::new();
-        assert_eq!(eval.eval("6 * 7").as_deref(), Some("42"));
-        assert_eq!(eval.eval("  6 * 7  ").as_deref(), Some("42"));
-        assert_eq!(eval.eval("6 * 8").as_deref(), Some("48"));
+        assert_eq!(eval.eval("6 * 7"), val("42"));
+        assert_eq!(eval.eval("  6 * 7  "), val("42"));
+        assert_eq!(eval.eval("6 * 8"), val("48"));
     }
 
     #[test]
     fn currency_identifiers_include_builtin_chf_and_custom_vnd() {
         let ids = currency_identifiers();
-        for code in ["USD", "$", "CHF", "chf", "VND", "vnd", "₫", "dong", "JPY", "GBP"] {
+        for code in [
+            "USD", "$", "CHF", "chf", "VND", "vnd", "₫", "dong", "JPY", "GBP",
+        ] {
             assert!(ids.contains(code), "missing currency identifier: {}", code);
         }
         assert!(!ids.contains("firefox"));
@@ -581,16 +764,50 @@ mod tests {
         fs::write(&tmp, SAMPLE_RATES_XML).unwrap();
 
         let mut eval = NumbatEvaluator::with_rates_cache(Some(tmp.clone()));
-        assert_eq!(eval.eval("3 USD to EUR").as_deref(), Some("2.5 €"));
-        assert_eq!(eval.eval("100 EUR to USD").as_deref(), Some("120 $"));
-        assert_eq!(eval.eval("3 USD to GBP").as_deref(), Some("2 £"));
-        assert_eq!(eval.eval("2 CHF to VND").as_deref(), Some("50000 VND"));
-        assert_eq!(eval.eval("2 chf to vnd").as_deref(), Some("50000 VND"));
-        assert_eq!(eval.eval("50000 vnd to chf").as_deref(), Some("2 CHF"));
-        assert_eq!(eval.eval("50000 VND to CHF").as_deref(), Some("2 CHF"));
-        assert_eq!(eval.eval("25000 ₫ to EUR").as_deref(), Some("1 €"));
+        assert_eq!(eval.eval("3 USD to EUR"), val("2.5 €"));
+        assert_eq!(eval.eval("100 EUR to USD"), val("120 $"));
+        assert_eq!(eval.eval("3 USD to GBP"), val("2 £"));
+        assert_eq!(eval.eval("2 CHF to VND"), val("50000 VND"));
+        assert_eq!(eval.eval("2 chf to vnd"), val("50000 VND"));
+        assert_eq!(eval.eval("50000 vnd to chf"), val("2 CHF"));
+        assert_eq!(eval.eval("50000 VND to CHF"), val("2 CHF"));
+        assert_eq!(eval.eval("25000 ₫ to EUR"), val("1 €"));
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn nonblocking_loading_then_wakes_and_evaluates() {
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let mut eval = NumbatEvaluator::with_custom_fetcher(None, move |_| {
+            let _ = release_rx.recv();
+            Some(SAMPLE_RATES_XML.to_owned())
+        });
+
+        // Must immediately return Loading without blocking.
+        assert_eq!(eval.eval("2 CHF to VND"), EvalOutcome::Loading);
+        assert!(eval.is_loading());
+        let wake_fd = eval.wake_fd().expect("expected wake pipe fd while loading");
+
+        // Non-currency expressions still evaluate immediately while rates load.
+        assert_eq!(eval.eval("2 + 2"), val("4"));
+        assert_eq!(eval.eval("50000 vnd to chf"), EvalOutcome::Loading);
+
+        // Release background fetcher and wait on wake_fd via poll(2).
+        release_tx.send(()).unwrap();
+        let mut pfd = libc::pollfd {
+            fd: wake_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let polled = unsafe { libc::poll(&mut pfd, 1, 2000) };
+        assert_eq!(polled, 1, "wake_fd should become readable when fetch completes");
+        assert!(eval.poll_rates_ready());
+        assert!(!eval.is_loading());
+        assert!(eval.wake_fd().is_none());
+
+        assert_eq!(eval.eval("50000 vnd to chf"), val("2 CHF"));
+        assert_eq!(eval.eval("2 CHF to VND"), val("50000 VND"));
     }
 
     #[test]
@@ -603,30 +820,29 @@ mod tests {
         let _ = fs::remove_file(&tmp);
 
         let mut eval = NumbatEvaluator::with_rates_cache(Some(tmp.clone()));
-        let usd_eur = eval.eval("3 USD to EUR");
-        assert!(
-            usd_eur.as_deref().map(|s| s.ends_with('€')).unwrap_or(false),
-            "unexpected USD->EUR result: {:?}",
-            usd_eur
-        );
-        let chf_vnd = eval.eval("50 chf to vnd");
-        assert!(
-            chf_vnd
-                .as_deref()
-                .map(|s| s.ends_with("VND"))
-                .unwrap_or(false),
-            "unexpected CHF->VND result: {:?}",
-            chf_vnd
-        );
-        let vnd_chf = eval.eval("100000 VND to CHF");
-        assert!(
-            vnd_chf
-                .as_deref()
-                .map(|s| s.ends_with("CHF"))
-                .unwrap_or(false),
-            "unexpected VND->CHF result: {:?}",
-            vnd_chf
-        );
+        assert_eq!(eval.eval("3 USD to EUR"), EvalOutcome::Loading);
+        let wake_fd = eval.wake_fd().expect("expected wake_fd");
+        let mut pfd = libc::pollfd {
+            fd: wake_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let polled = unsafe { libc::poll(&mut pfd, 1, 10_000) };
+        assert_eq!(polled, 1, "timed out waiting for live rates fetch");
+        assert!(eval.poll_rates_ready());
+
+        match eval.eval("3 USD to EUR") {
+            EvalOutcome::Value(s) => assert!(s.ends_with('€'), "unexpected: {}", s),
+            other => panic!("unexpected USD->EUR outcome: {:?}", other),
+        }
+        match eval.eval("50 chf to vnd") {
+            EvalOutcome::Value(s) => assert!(s.ends_with("VND"), "unexpected: {}", s),
+            other => panic!("unexpected CHF->VND outcome: {:?}", other),
+        }
+        match eval.eval("100000 VND to CHF") {
+            EvalOutcome::Value(s) => assert!(s.ends_with("CHF"), "unexpected: {}", s),
+            other => panic!("unexpected VND->CHF outcome: {:?}", other),
+        }
         assert!(tmp.exists(), "expected exchange-rates cache file to be created");
 
         let _ = fs::remove_file(&tmp);

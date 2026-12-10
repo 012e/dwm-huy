@@ -6,6 +6,7 @@ pub enum Schemes {
     SchemeNorm,
     SchemeSel,
     SchemeOut,
+    SchemeBorder,
     SchemeLast,
 }
 pub enum Clrs {
@@ -14,6 +15,12 @@ pub enum Clrs {
 }
 pub use Clrs::*;
 pub use Schemes::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowWidth {
+    Percent(u8),
+    Pixels(u32),
+}
 
 #[derive(Debug, PartialEq)]
 pub enum DefaultWidth {
@@ -27,6 +34,12 @@ pub enum DefaultWidth {
 pub struct Config {
     pub lines: c_uint,
     pub topbar: bool,
+    pub center: bool,
+    pub window_width: WindowWidth,
+    pub border_width: u32,
+    pub border_width_explicit: bool,
+    pub separator_height: u32,
+    pub item_spacing: u32,
     pub prompt: String,
     pub promptw: c_int,
     pub fontstrings: Vec<String>,
@@ -53,6 +66,12 @@ impl Default for Config {
         Self {
             lines: ConfigDefault::lines(),
             topbar: ConfigDefault::topbar(),
+            center: ConfigDefault::center(),
+            window_width: ConfigDefault::window_width(),
+            border_width: ConfigDefault::border_width(),
+            border_width_explicit: false,
+            separator_height: ConfigDefault::separator_height(),
+            item_spacing: ConfigDefault::item_spacing(),
             prompt: ConfigDefault::prompt(),
             promptw: 0,
             fontstrings: ConfigDefault::fontstrings(),

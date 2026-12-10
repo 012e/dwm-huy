@@ -13,6 +13,35 @@ args:
       help:  Places menu at bottom of the screen
       short: b
       long:  bottom
+  - center:
+      help:  Centers menu on screen (enabled by default)
+      short: c
+      long:  center
+  - no_center:
+      help:  Places menu as a full-width top/bottom bar instead of centered
+      long:  no-center
+  - width:
+      help:  Window width when centered (percentage like 20% or pixels like 400)
+      short: W
+      long:  width
+      takes_value: true
+      value_name: WIDTH
+  - border_width:
+      help:  Window border width in pixels
+      long:  bw
+      aliases: ["border-width"]
+      takes_value: true
+      value_name: PIXELS
+  - color_border:
+      help:  Window Border Color
+      long:  bc
+      takes_value: true
+      value_name: COLOR
+  - color_separator:
+      help:  Input/List Separator Color
+      long:  sc
+      takes_value: true
+      value_name: COLOR
   - fast:
       help:  Grabs keyboard before reading stdin
       short: f

@@ -4,7 +4,7 @@ use regex::RegexBuilder;
 use std::path::PathBuf;
 use yaml_rust::yaml::Yaml;
 
-use crate::config::{Clrs::*, Config, DefaultWidth, Schemes::*};
+use crate::config::{Clrs::*, Config, DefaultWidth, Schemes::*, WindowWidth};
 use crate::result::*;
 
 fn normalized_args() -> Vec<std::ffi::OsString> {
@@ -30,6 +30,9 @@ fn normalized_args() -> Vec<std::ffi::OsString> {
                 "-nf" => out.push("--nf".into()),
                 "-sb" => out.push("--sb".into()),
                 "-sf" => out.push("--sf".into()),
+                "-bw" => out.push("--bw".into()),
+                "-bc" => out.push("--bc".into()),
+                "-sc" => out.push("--sc".into()),
                 "-v" => out.push("-V".into()),
                 _ => out.push(arg),
             }
@@ -86,9 +89,29 @@ pub fn validate(config: &mut Config) -> CompResult<()> {
         .build()
         .map_err(|_| Die::Stderr("Could not build regex".to_owned()))?;
 
-    // bottom
-    if CLAP_FLAGS.occurrences_of("bottom") == 1 {
+    // bottom / center
+    if CLAP_FLAGS.occurrences_of("bottom") >= 1 {
         config.topbar = false;
+        config.center = false;
+    }
+    if CLAP_FLAGS.occurrences_of("no_center") >= 1 {
+        config.center = false;
+    }
+    if CLAP_FLAGS.occurrences_of("center") >= 1 {
+        config.center = true;
+    }
+
+    // width
+    if let Some(width) = CLAP_FLAGS.value_of("width") {
+        config.window_width = parse_window_width(width)?;
+    }
+
+    // border_width
+    if let Some(bw) = CLAP_FLAGS.value_of("border_width") {
+        config.border_width = bw
+            .parse::<u32>()
+            .map_err(|_| Die::Stderr("--bw: Border width must be a non-negative integer".to_owned()))?;
+        config.border_width_explicit = true;
     }
 
     // fast
@@ -157,6 +180,31 @@ pub fn validate(config: &mut Config) -> CompResult<()> {
             "--sb: Color must be in hex format (#123456 or #123)".to_owned(),
         ))?;
         config.colors[SchemeSel as usize][ColBg as usize][..color.len()]
+            .copy_from_slice(color.as_bytes());
+        // Follow selected background for border color unless --bc is explicitly passed
+        config.colors[SchemeBorder as usize][ColBg as usize][..color.len()]
+            .copy_from_slice(color.as_bytes());
+    }
+
+    // color_border
+    if let Some(color) = CLAP_FLAGS.value_of("color_border") {
+        let mut color = color.to_string();
+        color.push('\0');
+        color_regex.find_iter(&color).nth(0).ok_or(Die::Stderr(
+            "--bc: Color must be in hex format (#123456 or #123)".to_owned(),
+        ))?;
+        config.colors[SchemeBorder as usize][ColBg as usize][..color.len()]
+            .copy_from_slice(color.as_bytes());
+    }
+
+    // color_separator
+    if let Some(color) = CLAP_FLAGS.value_of("color_separator") {
+        let mut color = color.to_string();
+        color.push('\0');
+        color_regex.find_iter(&color).nth(0).ok_or(Die::Stderr(
+            "--sc: Color must be in hex format (#123456 or #123)".to_owned(),
+        ))?;
+        config.colors[SchemeBorder as usize][ColFg as usize][..color.len()]
             .copy_from_slice(color.as_bytes());
     }
 
@@ -259,4 +307,46 @@ pub fn validate(config: &mut Config) -> CompResult<()> {
     }
 
     Ok(())
+}
+
+pub fn parse_window_width(raw: &str) -> CompResult<WindowWidth> {
+    let trimmed = raw.trim();
+    if let Some(pct) = trimmed.strip_suffix('%') {
+        let v = pct.parse::<u8>().map_err(|_| {
+            Die::Stderr("--width: Percentage width must be an integer between 1 and 100".to_owned())
+        })?;
+        if v == 0 || v > 100 {
+            return Die::stderr(
+                "--width: Percentage width must be between 1% and 100%".to_owned(),
+            );
+        }
+        Ok(WindowWidth::Percent(v))
+    } else {
+        let v = trimmed.parse::<u32>().map_err(|_| {
+            Die::Stderr(
+                "--width: Width must be a positive pixel integer or percentage (e.g. 20%)"
+                    .to_owned(),
+            )
+        })?;
+        if v == 0 {
+            return Die::stderr("--width: Pixel width must be positive".to_owned());
+        }
+        Ok(WindowWidth::Pixels(v))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_window_width_accepts_percent_and_pixels() {
+        assert_eq!(parse_window_width("20%").unwrap(), WindowWidth::Percent(20));
+        assert_eq!(parse_window_width("100%").unwrap(), WindowWidth::Percent(100));
+        assert_eq!(parse_window_width("400").unwrap(), WindowWidth::Pixels(400));
+        assert!(parse_window_width("0%").is_err());
+        assert!(parse_window_width("101%").is_err());
+        assert!(parse_window_width("0").is_err());
+        assert!(parse_window_width("abc").is_err());
+    }
 }

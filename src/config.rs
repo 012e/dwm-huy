@@ -22,7 +22,7 @@ pub const SHOW_BAR: bool = true;
 pub const TOP_BAR: bool = true;
 
 pub const FONTS: &[&str] = &["Iosevka Nerd Font:size=13.5"];
-pub const DMENU_FONT: &str = "Iosevka Nerd Font:size=50";
+pub const DMENU_FONT: &str = "Iosevka Nerd Font:size=20";
 
 pub const COL_GRAY1: &str = "#222222";
 pub const COL_GRAY2: &str = "#444444";
@@ -193,11 +193,13 @@ impl Config {
             "-nb".to_string(),
             self.norm_colors.1.clone(),
             "-nf".to_string(),
-            self.norm_colors.0.clone(),
+            self.sel_colors.0.clone(),
             "-sb".to_string(),
             self.sel_colors.1.clone(),
             "-sf".to_string(),
             self.sel_colors.0.clone(),
+            "-p".to_string(),
+            "bin:".to_string(),
         ]
     }
 }

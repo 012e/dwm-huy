@@ -8,6 +8,7 @@ pub type CompResult<T> = Result<T, Die>;
 /// - Stderr: print to stderr, exit with code 1
 /// If an empty string is returned, nothing is printed
 /// but return codes are obeyed
+#[derive(Debug)]
 pub enum Die {
     Stdout(String),
     Stderr(String),

@@ -12,8 +12,9 @@ use regex::{Regex, RegexBuilder};
 use crate::config::ConfigDefault;
 use crate::config::DefaultWidth;
 use crate::config::Schemes::*;
+use crate::config::WindowWidth;
 use crate::frecency;
-use crate::numbat_calc;
+use crate::numbat_calc::{self, EvalOutcome};
 use std::path::PathBuf;
 
 impl Drw {
@@ -56,6 +57,8 @@ impl Drw {
                 })?;
                 Ok(recommendation)
             }
+            // Ignore Enter while exchange rates are still loading.
+            ItemKind::NumbatLoading => Ok(false),
         }
     }
 
@@ -87,8 +90,10 @@ impl Drw {
             now,
         );
         if matches.is_empty() && self.config.numbat_enabled {
-            if let Some(value) = self.numbat.eval(&self.input) {
-                return Ok(vec![Item::numbat(value, self)?]);
+            match self.numbat.eval(&self.input) {
+                EvalOutcome::Value(value) => return Ok(vec![Item::numbat(value, self)?]),
+                EvalOutcome::Loading => return Ok(vec![Item::numbat_loading(self)?]),
+                EvalOutcome::None => {}
             }
         }
         Ok(matches)
@@ -98,16 +103,31 @@ impl Drw {
 /// The following are the default config values, loaded just after program init
 impl ConfigDefault {
     pub fn lines() -> u32 {
-        0
+        7
     }
     pub fn topbar() -> bool {
         true
+    }
+    pub fn center() -> bool {
+        true
+    }
+    pub fn window_width() -> WindowWidth {
+        WindowWidth::Percent(20)
+    }
+    pub fn border_width() -> u32 {
+        3
+    }
+    pub fn separator_height() -> u32 {
+        2
+    }
+    pub fn item_spacing() -> u32 {
+        2
     }
     pub fn prompt() -> String {
         String::new()
     }
     pub fn fontstrings() -> Vec<String> {
-        vec!["mono:size=10".to_owned()]
+        vec!["Iosevka Nerd Font:size=20".to_owned()]
     }
     pub fn fast() -> bool {
         false
@@ -124,9 +144,11 @@ impl ConfigDefault {
     pub fn colors() -> [[[u8; 8]; 2]; SchemeLast as usize] {
         /*                         [  fg             bg         ]*/
         let mut arr = [[[0; 8]; 2]; SchemeLast as usize];
-        arr[SchemeNorm as usize] = [*b"#bbbbbb\0", *b"#222222\0"];
+        arr[SchemeNorm as usize] = [*b"#eeeeee\0", *b"#222222\0"];
         arr[SchemeSel as usize] = [*b"#eeeeee\0", *b"#005577\0"];
         arr[SchemeOut as usize] = [*b"#000000\0", *b"#00ffff\0"];
+        // SchemeBorder: ColFg = separator line, ColBg = outer window border
+        arr[SchemeBorder as usize] = [*b"#225577\0", *b"#005577\0"];
         arr
     }
     pub fn nostdin() -> bool {
