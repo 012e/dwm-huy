@@ -172,6 +172,16 @@ fn config_default_parity() {
     assert_eq!(dmenu[1], "-m");
     assert_eq!(dmenu[2], "2");
 
+    let mod_p = cfg
+        .keys
+        .iter()
+        .find(|k| k.modifier == cfg.modkey && k.keysym == dwm::x11::consts::XK_P)
+        .expect("Mod+p keybind should exist");
+    assert!(
+        matches!(mod_p.action, dwm::types::Action::Spawn { is_dmenu: true, .. }),
+        "Mod+p should launch dmenu by default"
+    );
+
     // Verify no duplicate (click, mask, button) bindings
     let mut seen = HashSet::new();
     for b in &cfg.buttons {

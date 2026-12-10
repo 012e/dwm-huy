@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# main : () -> string
+# Return a path to a block special file that exists on this system.
+function main {
+	local dev
+	dev="$(find /dev -maxdepth 2 -type b 2>/dev/null | head -n 1)"
+	if [ -n "$dev" ]; then
+		echo "$dev"
+		return 0
+	fi
+	echo "/dev/disk/by-diskseq/1"
+	return 0
+}
+
+main "$@"

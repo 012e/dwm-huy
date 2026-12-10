@@ -1,0 +1,31 @@
+[package]
+name = "dmenu"
+version = "5.5.3"
+authors = ["Shizcow <pohl.devin@gmail.com>"]
+edition = "2018"
+description = "Dynamic menu for X11 (ported from Shizcow/dmenu-rs)"
+license = "GPL-3.0-only"
+build = "build.rs"
+
+[[bin]]
+name = "dmenu"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "2.33.3", features = ["yaml"] }
+itertools = "0.9"
+lazy_static = "1.4.0"
+libc = "0.2"
+regex = "1"
+rustc_version_runtime = "0.2.0"
+servo-fontconfig = "0.5.0"
+unicode-segmentation = "1.6.0"
+yaml-rust = "0.3"
+x11 = "2.18.2"
+
+[target.'cfg(target_os = "openbsd")'.dependencies]
+pledge = "0.4.0"
+
+[features]
+Xinerama = []
+default = ["Xinerama"]

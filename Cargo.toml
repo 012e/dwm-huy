@@ -3,14 +3,14 @@ name = "dwm"
 version = "6.8.0"
 edition = "2024"
 description = "Dynamic window manager for X11 (idiomatic Rust port of dwm-huy)"
-license = "MIT"
+license = "GPL-3.0-only"
 default-run = "dwm"
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 fastrand = "2"
 fontdb = { version = "0.24", default-features = false, features = ["std", "fs", "fontconfig"] }
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "event"] }
 swash = "0.2"
 thiserror = "2"
 x11rb = { version = "0.14", features = ["xinerama"] }
@@ -24,16 +24,16 @@ name = "dwm"
 path = "src/main.rs"
 
 [[bin]]
-name = "dwmbar"
-path = "src/bin/dwmbar.rs"
-
-[[bin]]
 name = "transient"
 path = "src/bin/transient.rs"
 
 [[bench]]
 name = "startup"
 harness = false
+
+[workspace]
+members = [".", "dmenu", "dmenu/stest"]
+default-members = [".", "dmenu", "dmenu/stest"]
 
 [profile.release]
 opt-level = 3

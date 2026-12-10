@@ -11,13 +11,12 @@ use tempfile::TempDir;
 
 use dwm::autostart::{
     self, AutostartConfig, CommandRunner, build_delayed_commands, build_immediate_commands,
-    is_sleep_time, list_wallpaper_files, pick_random_wallpaper, run_chained_command,
-    sleep_notifier_step,
+    list_wallpaper_files, pick_random_wallpaper, run_chained_command,
 };
 use dwm::bar::{
     BarCollector, BarConfig, BarDataSource, CpuSample, StopSignal, SystemBarDataSource,
     average_battery_capacity, compute_cpu_percent, format_bar_status, format_battery,
-    format_cpu_percent, format_ram_mb, format_volume, has_queue_files, interruptible_sleep,
+    format_cpu_percent, format_ram_mb, format_volume, interruptible_sleep,
     pa_cvolume_avg_to_percent, parse_cpu_temp_millic, parse_meminfo_used_mb,
     parse_pa_server_info_reply, parse_pa_sink_info_reply, parse_pamixer_human, parse_proc_stat,
     read_battery_sysfs, should_warn_low_battery, write_cpu_percent,
@@ -127,7 +126,7 @@ fn battery_volume_temp_and_bar_formatting() {
 }
 
 #[test]
-fn sysfs_battery_and_queue_file_detection() {
+fn sysfs_battery_detection() {
     let tmp = TempDir::new().unwrap();
     let ps = tmp.path().join("power_supply");
     fs::create_dir_all(ps.join("BAT0")).unwrap();
@@ -169,16 +168,6 @@ fn sysfs_battery_and_queue_file_detection() {
         ..Default::default()
     };
     assert_eq!(read_battery_sysfs(&cfg_missing), None);
-
-    // Queue file detection
-    let qdir = tmp.path().join("queue");
-    fs::create_dir_all(&qdir).unwrap();
-    assert!(!has_queue_files(&qdir));
-    fs::write(qdir.join("unrelated-file"), "").unwrap();
-    assert!(!has_queue_files(&qdir));
-    fs::write(qdir.join("dwmbar-queue-123"), "").unwrap();
-    assert!(has_queue_files(&qdir));
-    assert!(!has_queue_files(&tmp.path().join("nonexistent")));
 }
 
 struct MockBarSource {
@@ -222,10 +211,8 @@ impl BarDataSource for MockBarSource {
 }
 
 #[test]
-fn bar_collector_multi_tick_low_battery_and_queue_skip() {
-    let tmp = TempDir::new().unwrap();
+fn bar_collector_multi_tick_and_low_battery() {
     let cfg = BarConfig {
-        queue_dir: tmp.path().to_path_buf(),
         initial_cpu_sample_delay: Duration::from_millis(50),
         low_battery_threshold: 10,
         ..Default::default()
@@ -247,20 +234,16 @@ fn bar_collector_multi_tick_low_battery_and_queue_skip() {
     let mut collector = BarCollector::new(cfg, source);
 
     // Tick 1 sleeps once to obtain delta and triggers low-battery alert (8 < 10, offline)
-    let bar1 = collector.collect_if_not_queued().expect("not queued");
+    let bar1 = collector.collect();
     assert_eq!(bar1, "| 50.0% 3200MB | muted | Wed 25/11 00:15:00 | 8 |");
     assert_eq!(collector.source().slept, vec![Duration::from_millis(50)]);
     assert_eq!(collector.source().low_battery_alerts, vec![8]);
 
     // Tick 2 reuses previous CPU sample without sleeping
-    let bar2 = collector.collect_if_not_queued().expect("not queued");
+    let bar2 = collector.collect();
     assert_eq!(bar2, "| 10.0% 3200MB | muted | Wed 25/11 00:15:00 | 8 |");
     assert_eq!(collector.source().slept.len(), 1);
     assert_eq!(collector.source().low_battery_alerts, vec![8, 8]);
-
-    // Presence of dwmbar-queue* pauses bar collection
-    fs::write(tmp.path().join("dwmbar-queue-vol"), "").unwrap();
-    assert_eq!(collector.collect_if_not_queued(), None);
 }
 
 #[test]
@@ -414,11 +397,9 @@ impl BarDataSource for CountingBarSource {
 
 #[test]
 fn scheduled_ticks_refresh_only_time_every_second_and_stats_every_interval() {
-    let tmp = TempDir::new().unwrap();
     let cfg = BarConfig {
         interval: Duration::from_secs(5),
         time_interval: Duration::from_secs(1),
-        queue_dir: tmp.path().to_path_buf(),
         initial_cpu_sample_delay: Duration::ZERO,
         ..Default::default()
     };
@@ -443,8 +424,8 @@ fn scheduled_ticks_refresh_only_time_every_second_and_stats_every_interval() {
 
     // t = 0s: full stats + time
     assert_eq!(
-        collector.collect_scheduled(t0).as_deref(),
-        Some("| 50.0% 4000MB | 50 | Wed 25/11 01:00:01 | C90 |")
+        collector.collect_scheduled(t0),
+        "| 50.0% 4000MB | 50 | Wed 25/11 01:00:01 | C90 |"
     );
     assert_eq!(collector.source().cpu_reads, 2);
     assert_eq!(collector.source().ram_reads, 1);
@@ -454,9 +435,7 @@ fn scheduled_ticks_refresh_only_time_every_second_and_stats_every_interval() {
 
     // t = 1s, 2s, 3s, 4s: ONLY time refreshes; zero stat probes!
     for sec in 1..=4 {
-        let bar = collector
-            .collect_scheduled(t0 + Duration::from_secs(sec))
-            .unwrap();
+        let bar = collector.collect_scheduled(t0 + Duration::from_secs(sec));
         assert_eq!(
             bar,
             format!("| 50.0% 4000MB | 50 | Wed 25/11 01:00:{:02} | C90 |", sec + 1)
@@ -470,16 +449,38 @@ fn scheduled_ticks_refresh_only_time_every_second_and_stats_every_interval() {
 
     // t = 5s: full stats refresh again + time
     assert_eq!(
-        collector
-            .collect_scheduled(t0 + Duration::from_secs(5))
-            .as_deref(),
-        Some("| 10.0% 4000MB | 50 | Wed 25/11 01:00:06 | C90 |")
+        collector.collect_scheduled(t0 + Duration::from_secs(5)),
+        "| 10.0% 4000MB | 50 | Wed 25/11 01:00:06 | C90 |"
     );
     assert_eq!(collector.source().cpu_reads, 3);
     assert_eq!(collector.source().ram_reads, 2);
     assert_eq!(collector.source().vol_reads, 2);
     assert_eq!(collector.source().bat_reads, 2);
     assert_eq!(collector.source().date_reads, 6);
+}
+
+#[test]
+fn nonblocking_prime_and_wm_builtin_bar_tick() {
+    use dwm::config::Config;
+    use dwm::wm::WindowManager;
+    use dwm::x11::mock::MockBackend;
+
+    let cfg = Config::default();
+    let backend = MockBackend::new(1920, 1080);
+    let mut wm = WindowManager::new(backend, cfg);
+
+    let bar_cfg = BarConfig {
+        initial_cpu_sample_delay: Duration::from_millis(150),
+        ..Default::default()
+    };
+    let t0 = std::time::Instant::now();
+    wm.enable_builtin_bar(bar_cfg);
+    // Priming must be non-blocking (never sleeps 150ms)
+    assert!(t0.elapsed() < Duration::from_millis(80));
+
+    // Tick updates wm.stext directly in memory (no X11 WM_NAME round-trip)
+    assert!(wm.tick_builtin_bar(t0));
+    assert!(wm.stext.starts_with("| ") && wm.stext.ends_with(" |") && wm.stext.matches('|').count() == 5);
 }
 
 // =========================================================================
@@ -492,7 +493,6 @@ fn autostart_default_config_matches_original_script() {
     assert!(cfg.enable_builtin);
     assert!(cfg.enable_bar);
     assert_eq!(cfg.delayed_wait, Duration::from_secs(3));
-    assert_eq!(cfg.sleep_notifier_hour, Some(23));
     assert!(cfg.immediate_cmds.contains(&vec!["remapkey".into()]));
     assert!(cfg.immediate_cmds.contains(&vec!["xset".into(), "dpms".into(), "0".into(), "0".into(), "300".into()]));
     assert!(cfg.immediate_cmds.contains(&vec!["xset".into(), "r".into(), "rate".into(), "150".into(), "40".into()]));
@@ -581,7 +581,7 @@ impl CommandRunner for MockRunner {
 }
 
 #[test]
-fn chained_commands_and_sleep_notifier_logic() {
+fn chained_commands_logic() {
     // First succeeds -> second is spawned detached
     let mut runner_ok = MockRunner {
         wait_results: VecDeque::from([true]),
@@ -612,31 +612,6 @@ fn chained_commands_and_sleep_notifier_logic() {
     );
     assert_eq!(runner_fail.waited, vec![vec!["remapkey".to_string()]]);
     assert!(runner_fail.detached.is_empty());
-
-    // Sleep time threshold checks
-    assert!(!is_sleep_time(0, 23));
-    assert!(!is_sleep_time(22, 23));
-    assert!(is_sleep_time(23, 23));
-
-    let mut runner_sleep = MockRunner {
-        wait_results: VecDeque::from([true]),
-        waited: Vec::new(),
-        detached: Vec::new(),
-    };
-    assert!(!sleep_notifier_step(&mut runner_sleep, 22, 23));
-    assert!(runner_sleep.waited.is_empty());
-    assert!(runner_sleep.detached.is_empty());
-
-    assert!(sleep_notifier_step(&mut runner_sleep, 23, 23));
-    assert_eq!(
-        runner_sleep.waited,
-        vec![vec![
-            "notify-send".to_string(),
-            "Good night".to_string(),
-            "It's time to sleep".to_string(),
-        ]]
-    );
-    assert_eq!(runner_sleep.detached, vec![vec!["sound".to_string()]]);
 }
 
 #[test]
@@ -652,7 +627,6 @@ fn autostart_handle_starts_and_stops_cleanly() {
         delayed_wait: Duration::from_secs(10),
         delayed_cmds: vec![vec!["true".into()]],
         device_sound_script: None,
-        sleep_notifier_hour: Some(25), // never triggers
         ..Default::default()
     };
     let mut handle = autostart::launch_builtin_autostart(&cfg, None, None, None);

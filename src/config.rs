@@ -399,7 +399,6 @@ impl Default for Config {
             },
         ];
 
-        let rofirun = svec(&["rofi", "-matching", "fuzzy", "-show", "run"]);
         let rofidrun = svec(&["rofi", "-matching", "fuzzy", "-show", "drun"]);
         let termcmd = svec(&["ghosttmux"]);
         let volumeup = svec(&["volume", "up"]);
@@ -446,7 +445,10 @@ impl Default for Config {
             KeyBind {
                 modifier: MODKEY,
                 keysym: XK_P,
-                action: spawn(rofirun),
+                action: Action::Spawn {
+                    cmd: Vec::new(),
+                    is_dmenu: true,
+                },
             },
             KeyBind {
                 modifier: MODKEY | SHIFT_MASK,

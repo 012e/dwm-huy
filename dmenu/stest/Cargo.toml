@@ -1,0 +1,8 @@
+[package]
+name = "stest"
+version = "5.5.3"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[dependencies]
+clap = { version = "4.1.8", features = ["derive"] }

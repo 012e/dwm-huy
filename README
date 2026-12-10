@@ -1,29 +1,39 @@
-dwm - dynamic window manager (Rust port)
-========================================
-dwm is an extremely fast, small, and dynamic window manager for X,
-ported entirely to idiomatic Rust using Xlib, Xft, Fontconfig, and Xinerama.
+dwm + dmenu - dynamic window manager & dynamic menu (Rust workspace)
+====================================================================
+This repository contains:
+- `dwm`: dynamic window manager for X11, ported to safe Rust (`x11rb`, `fontdb`, `swash`)
+- `dmenu` & `stest`: dynamic menu for X11 (`dmenu`, `stest`, `dmenu_path`, `dmenu_run`),
+  ported from https://github.com/Shizcow/dmenu-rs
+
+License
+-------
+Licensed under the GNU General Public License v3.0 (see `LICENSE`).
+Original suckless `dwm` MIT/X Consortium copyright notice is preserved in `LICENSE-MIT`.
 
 
 Requirements
 ------------
 - Rust toolchain (`cargo` / `rustc`, edition 2024)
 - `pkg-config`
-- Xlib, Xinerama, Xft, Fontconfig, and FreeType development headers/libraries
+- Xlib, Xinerama, Xft, Fontconfig, and FreeType development headers/libraries (for `dmenu`)
 
 
 Building & Testing
 ------------------
     cargo build --release
-    cargo test
-    python3 scripts/e2e.py        # automated headless X11 + live Xft/Drw integration tests
+    cargo test --workspace
+    python3 scripts/e2e.py        # automated headless X11 integration tests for dwm
     python3 scripts/spawn.py      # interactive nested Xephyr session
-    python3 scripts/install.py    # build and install dwm, man page, and autostart symlink
+    python3 scripts/install.py    # build and install dwm, dmenu, stest, scripts, man pages, and autostart symlink
     python3 scripts/install.py --uninstall
 
 Or via `make`:
 
-    make
-    make test
+    make                          # builds dwm, dmenu, and stest
+    make dwm                      # builds dwm only
+    make dmenu                    # builds dmenu only
+    make stest                    # builds stest only
+    make test                     # runs workspace tests
     make e2e
     make spawn
     make clean install
@@ -34,4 +44,4 @@ Configuration
 Configuration of dwm (keybinds, rules, appearance, bar, and built-in Rust autostart)
 is done by editing `src/config.rs`, `src/bar.rs`, and `src/autostart.rs` and rebuilding.
 Set `DWM_NO_AUTOSTART=1` to disable autostart in nested/test sessions, or run
-`dwmbar --once --stdout` to inspect status bar output directly.
+`dwm --status` to inspect built-in status bar output directly.

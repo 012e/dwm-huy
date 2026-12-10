@@ -5,8 +5,10 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::autostart::{self, AutostartHandle};
+use crate::bar::{BarCollector, BarConfig, SystemBarDataSource};
 use crate::config::Config;
 use crate::pure;
 use crate::types::{
@@ -15,8 +17,8 @@ use crate::types::{
 use crate::util;
 use crate::x11::consts::*;
 use crate::x11::{
-    Atom, ColorSchemeId, CursorKind, ErrorHandlerMode, Time, Window, WindowAttributes, X11Backend,
-    XEvent,
+    Atom, ColorSchemeId, CursorKind, ErrorHandlerMode, NextEvent, Time, Window, WindowAttributes,
+    X11Backend, XEvent,
 };
 
 /// Create an initialized [`Monitor`] with per-tag defaults from `cfg`.
@@ -102,6 +104,9 @@ pub struct WindowManager<B: X11Backend> {
     pub last_motion_mon: Option<MonId>,
     pub last_layout: LayoutKind,
     pub autostart_handle: Option<AutostartHandle>,
+    bar_collector: Option<BarCollector<SystemBarDataSource>>,
+    bar_buf: String,
+    next_bar_tick: Option<Instant>,
 }
 
 impl<B: X11Backend> WindowManager<B> {
@@ -226,6 +231,9 @@ impl<B: X11Backend> WindowManager<B> {
             last_motion_mon: None,
             last_layout: LayoutKind::Tile,
             autostart_handle: None,
+            bar_collector: None,
+            bar_buf: String::new(),
+            next_bar_tick: None,
         };
 
         wm.update_geom();
@@ -3051,30 +3059,86 @@ impl<B: X11Backend> WindowManager<B> {
         }
 
         if !ran_override_script && self.cfg.autostart.enable_builtin {
-            let display_name = std::env::var("DISPLAY").ok();
+            if self.cfg.autostart.enable_bar {
+                self.enable_builtin_bar(self.cfg.autostart.bar.clone());
+            }
             let handle = autostart::launch_builtin_autostart(
                 &self.cfg.autostart,
                 home.map(PathBuf::from),
                 data_dir,
-                display_name,
+                None,
             );
             self.autostart_handle = Some(handle);
         }
     }
 
-    /// Main X11 event loop.
+    /// Enable the built-in status bar collector directly inside `dwm`'s main event loop
+    /// (zero extra threads and zero second X11 connection).
+    pub fn enable_builtin_bar(&mut self, cfg: BarConfig) {
+        let now = Instant::now();
+        let mut collector = BarCollector::new(cfg, SystemBarDataSource::new());
+        collector.prime_nonblocking(now);
+        self.bar_collector = Some(collector);
+        if self.bar_buf.capacity() < 64 {
+            self.bar_buf.reserve(64);
+        }
+        self.next_bar_tick = Some(now);
+    }
+
+    /// Collect and render a scheduled built-in status bar tick at `now`.
+    /// Returns `true` if the status text changed and the bar was redrawn.
+    pub fn tick_builtin_bar(&mut self, now: Instant) -> bool {
+        let Some(collector) = self.bar_collector.as_mut() else {
+            return false;
+        };
+        collector.collect_scheduled_into(now, &mut self.bar_buf);
+        let delay = collector.next_wakeup_delay(now);
+        self.next_bar_tick = Some(now + delay);
+
+        if self.bar_buf != self.stext {
+            self.stext.clear();
+            self.stext.push_str(&self.bar_buf);
+            self.draw_bar(self.selmon);
+            return true;
+        }
+        false
+    }
+
+    fn next_bar_tick_timeout(&self) -> Option<Duration> {
+        let due = self.next_bar_tick?;
+        Some(due.saturating_duration_since(Instant::now()))
+    }
+
+    /// Main X11 event loop (also driving the built-in status bar when enabled).
     pub fn run_loop(&mut self) {
+        if self.bar_collector.is_some() {
+            self.tick_builtin_bar(Instant::now());
+        }
         while self.running {
-            let Some(ev) = self.x11.next_event() else {
-                break;
-            };
-            self.handle_event(ev);
+            let timeout = self.next_bar_tick_timeout();
+            match self.x11.next_event_timeout(timeout) {
+                NextEvent::Event(ev) => {
+                    self.handle_event(ev);
+                    if self.bar_collector.is_some() {
+                        let now = Instant::now();
+                        if self.next_bar_tick.is_some_and(|due| now >= due) {
+                            self.tick_builtin_bar(now);
+                        }
+                    }
+                }
+                NextEvent::Timeout => {
+                    self.tick_builtin_bar(Instant::now());
+                }
+                NextEvent::Closed => break,
+            }
         }
     }
 
-    /// Stop background autostart/bar threads, unmanage all clients, destroy bars/systray/wmcheckwin,
-    /// and restore focus before exit.
+    /// Stop background autostart threads, release built-in bar resources, unmanage all clients,
+    /// destroy bars/systray/wmcheckwin, and restore focus before exit.
     pub fn cleanup(&mut self) {
+        self.bar_collector = None;
+        self.next_bar_tick = None;
         if let Some(mut handle) = self.autostart_handle.take() {
             handle.stop();
         }

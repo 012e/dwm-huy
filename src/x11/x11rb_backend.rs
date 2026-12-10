@@ -3,6 +3,9 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::xinerama;
@@ -23,8 +26,8 @@ use crate::util;
 use crate::x11::consts::*;
 use crate::x11::drw::{ColorScheme, Drw};
 use crate::x11::{
-    Atom, ColorSchemeId, Cursor, CursorKind, ErrorHandlerMode, KeySym, Pixel, RawRect, Window,
-    WindowAttributes, WmHints, WmNormalHints, X11Backend, X11Error, XEvent,
+    Atom, ColorSchemeId, Cursor, CursorKind, ErrorHandlerMode, KeySym, NextEvent, Pixel, RawRect,
+    Window, WindowAttributes, WmHints, WmNormalHints, X11Backend, X11Error, XEvent,
 };
 
 // Core X11 protocol request opcodes from <X11/Xproto.h>.
@@ -1253,6 +1256,54 @@ impl X11Backend for X11rbBackend {
                     }
                 }
                 Err(_) => return None,
+            }
+        }
+    }
+
+    fn next_event_timeout(&mut self, timeout: Option<Duration>) -> NextEvent {
+        let _ = self.conn.flush();
+        if let Some(ev) = self.pending_events.pop_front() {
+            return NextEvent::Event(ev);
+        }
+        let Some(timeout) = timeout else {
+            return match self.next_event() {
+                Some(ev) => NextEvent::Event(ev),
+                None => NextEvent::Closed,
+            };
+        };
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.conn.poll_for_event() {
+                Ok(Some(Event::Error(err))) => self.handle_protocol_error(&err),
+                Ok(Some(ev)) => {
+                    if let Some(decoded) = decode_x11rb_event(ev) {
+                        return NextEvent::Event(decoded);
+                    }
+                }
+                Err(_) => return NextEvent::Closed,
+                Ok(None) => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return NextEvent::Timeout;
+                    }
+                    let ts = Timespec {
+                        tv_sec: rem.as_secs() as i64,
+                        tv_nsec: i64::from(rem.subsec_nanos()),
+                    };
+                    let mut pfds = [PollFd::new(self.conn.stream(), PollFlags::IN)];
+                    match poll(&mut pfds, Some(&ts)) {
+                        Ok(0) => return NextEvent::Timeout,
+                        Ok(_) => {
+                            let revents = pfds[0].revents();
+                            if revents.intersects(PollFlags::ERR | PollFlags::NVAL) {
+                                return NextEvent::Closed;
+                            }
+                        }
+                        Err(e) if e == rustix::io::Errno::INTR => continue,
+                        Err(_) => return NextEvent::Closed,
+                    }
+                }
             }
         }
     }

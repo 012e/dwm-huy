@@ -4,6 +4,8 @@ pub mod drw;
 pub mod mock;
 pub mod x11rb_backend;
 
+use std::time::Duration;
+
 use thiserror::Error;
 
 pub type Window = u64;
@@ -343,6 +345,14 @@ pub enum XEvent {
     },
 }
 
+/// Outcome of waiting for an X11 event with an optional timeout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NextEvent {
+    Event(XEvent),
+    Timeout,
+    Closed,
+}
+
 /// Abstract X11 + Drawing + Process backend so [`crate::wm::WindowManager`] is fully unit-testable
 /// without an X server while delegating directly to Xlib/Xft/Xinerama in production.
 pub trait X11Backend {
@@ -470,6 +480,12 @@ pub trait X11Backend {
     fn set_selection_owner(&mut self, sel: Atom, win: Window);
     fn get_selection_owner(&mut self, sel: Atom) -> Window;
     fn next_event(&mut self) -> Option<XEvent>;
+    fn next_event_timeout(&mut self, _timeout: Option<Duration>) -> NextEvent {
+        match self.next_event() {
+            Some(ev) => NextEvent::Event(ev),
+            None => NextEvent::Closed,
+        }
+    }
     fn mask_event(&mut self, mask: u64) -> Option<XEvent>;
     fn drain_enter_notify(&mut self);
     fn xinerama_query_screens(&mut self) -> Option<Vec<RawRect>>;

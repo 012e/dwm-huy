@@ -4,6 +4,7 @@
 
 use std::process::ExitCode;
 
+use dwm::bar::{BarCollector, BarConfig, SystemBarDataSource};
 use dwm::config::Config;
 use dwm::util;
 use dwm::wm::WindowManager;
@@ -16,9 +17,14 @@ fn main() -> ExitCode {
             eprintln!("dwm-{}", util::VERSION);
             return ExitCode::from(1);
         }
+        [flag] if flag == "--status" => {
+            let mut collector = BarCollector::new(BarConfig::default(), SystemBarDataSource::new());
+            println!("{}", collector.collect());
+            return ExitCode::SUCCESS;
+        }
         [] => {}
         _ => {
-            eprintln!("usage: dwm [-v]");
+            eprintln!("usage: dwm [-v | --status]");
             return ExitCode::from(1);
         }
     }

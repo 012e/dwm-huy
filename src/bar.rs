@@ -1,4 +1,4 @@
-//! Native Rust status bar collector & X11 root-name updater (port of `autostart/dwmbar`).
+//! Native Rust status bar collector embedded directly into `dwm`.
 
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -8,15 +8,11 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{Datelike, Local, Timelike};
-use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, PropMode};
-use x11rb::rust_connection::RustConnection;
-use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
@@ -49,9 +45,6 @@ const PA_TAG_CHANNEL_MAP: u8 = b'm';
 const PA_TAG_CVOLUME: u8 = b'v';
 const PA_TAG_PROPLIST: u8 = b'P';
 
-/// Safety margin for trusting a cached directory `mtime` against coarse filesystem timer ticks.
-const QUEUE_DIR_MTIME_SAFETY_MARGIN: Duration = Duration::from_millis(50);
-
 /// Raw aggregate CPU jiffies snapshot from `/proc/stat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CpuSample {
@@ -66,8 +59,6 @@ pub struct BarConfig {
     pub interval: Duration,
     /// Update interval for the clock/time segment only (default: 1s).
     pub time_interval: Duration,
-    /// Directory checked for `dwmbar-queue*` pause/lock files (default: `/tmp`).
-    pub queue_dir: PathBuf,
     /// Power supply battery directory names under `power_supply_root` (default: `["BAT0"]`).
     pub batteries: Vec<String>,
     /// Candidate AC adapter directory names checked in order (default: `["ADP0", "AC"]`).
@@ -85,7 +76,6 @@ impl Default for BarConfig {
         Self {
             interval: Duration::from_secs(5),
             time_interval: Duration::from_secs(1),
-            queue_dir: PathBuf::from("/tmp"),
             batteries: vec!["BAT0".to_string()],
             ac_adapters: vec!["ADP0".to_string(), "AC".to_string()],
             power_supply_root: PathBuf::from("/sys/class/power_supply"),
@@ -334,16 +324,6 @@ pub fn format_bar_status(cpu: &str, ram: &str, vol: &str, date: &str, bat: &str)
     );
     let _ = write!(s, "| {cpu} {ram} | {vol} | {date} | {bat} |");
     s
-}
-
-/// Return `true` if `dir` contains any entry whose name starts with `"dwmbar-queue"`.
-pub fn has_queue_files(dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return false;
-    };
-    entries
-        .flatten()
-        .any(|entry| entry.file_name().as_encoded_bytes().starts_with(b"dwmbar-queue"))
 }
 
 /// Read up to `buf.len()` bytes from the beginning of an open file handle into `buf`.
@@ -1130,33 +1110,14 @@ impl BarDataSource for SystemBarDataSource {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct QueueDirCache {
-    mtime_sec: i64,
-    mtime_nsec: i64,
-    has_files: bool,
-}
-
-fn dir_mtime_is_stale_enough(mtime_sec: i64, mtime_nsec: i64) -> bool {
-    if mtime_sec < 0 || mtime_nsec < 0 {
-        return false;
-    }
-    let mtime = UNIX_EPOCH + Duration::new(mtime_sec as u64, mtime_nsec as u32);
-    SystemTime::now()
-        .duration_since(mtime)
-        .is_ok_and(|age| age > QUEUE_DIR_MTIME_SAFETY_MARGIN)
-}
-
 /// Tolerance window so wall-clock-aligned 1s ticks hit exact `interval` boundaries without drifting.
 const STATS_SCHEDULE_LEAD: Duration = Duration::from_millis(25);
 
-/// Stateful status bar collector maintaining the previous CPU sample, cached non-time segments,
-/// and queue-dir mtime cache.
+/// Stateful status bar collector maintaining the previous CPU sample and cached non-time segments.
 pub struct BarCollector<D: BarDataSource> {
     cfg: BarConfig,
     source: D,
     prev_cpu: Option<CpuSample>,
-    queue_cache: Option<QueueDirCache>,
     cached_prefix: String,
     cached_suffix: String,
     has_stats: bool,
@@ -1169,7 +1130,6 @@ impl<D: BarDataSource> BarCollector<D> {
             cfg,
             source,
             prev_cpu: None,
-            queue_cache: None,
             cached_prefix: String::with_capacity(40),
             cached_suffix: String::with_capacity(12),
             has_stats: false,
@@ -1265,56 +1225,35 @@ impl<D: BarDataSource> BarCollector<D> {
         out
     }
 
-    fn is_queued(&mut self) -> bool {
-        let Ok(meta) = fs::metadata(&self.cfg.queue_dir) else {
-            self.queue_cache = None;
-            return false;
-        };
-        let mtime_sec = meta.mtime();
-        let mtime_nsec = meta.mtime_nsec();
-        if let Some(cache) = self.queue_cache
-            && cache.mtime_sec == mtime_sec
-            && cache.mtime_nsec == mtime_nsec
-            && dir_mtime_is_stale_enough(mtime_sec, mtime_nsec)
-        {
-            return cache.has_files;
+    /// Prime the initial CPU sample without blocking/sleeping, scheduling the first full stats
+    /// refresh after `cfg.initial_cpu_sample_delay` so `dwm`'s event loop stays responsive.
+    pub fn prime_nonblocking(&mut self, now: Instant) {
+        let delay = self.cfg.initial_cpu_sample_delay;
+        self.cfg.initial_cpu_sample_delay = Duration::ZERO;
+        if self.prev_cpu.is_none() {
+            self.prev_cpu = self.source.read_cpu_sample();
         }
-        let has_files = has_queue_files(&self.cfg.queue_dir);
-        self.queue_cache = Some(QueueDirCache {
-            mtime_sec,
-            mtime_nsec,
-            has_files,
-        });
-        has_files
-    }
-
-    /// Collect directly into `out` unless `/tmp/dwmbar-queue*` pause files are present.
-    /// Returns `true` if `out` was populated.
-    pub fn collect_if_not_queued_into(&mut self, out: &mut String) -> bool {
-        if self.is_queued() {
-            false
-        } else {
-            self.collect_into(out);
-            true
+        if !delay.is_zero() {
+            self.next_stats_at = Some(now + delay);
         }
     }
 
-    /// Collect and return `Some(bar)` unless `/tmp/dwmbar-queue*` pause files are present.
-    pub fn collect_if_not_queued(&mut self) -> Option<String> {
-        if self.is_queued() {
-            None
-        } else {
-            Some(self.collect())
+    /// Return how long `dwm`'s event loop should wait before the next bar tick.
+    pub fn next_wakeup_delay(&self, now: Instant) -> Duration {
+        let mut delay = duration_until_next_tick(self.cfg.time_interval, self.cfg.interval);
+        if let Some(due) = self.next_stats_at {
+            let until_stats = due.saturating_duration_since(now);
+            if until_stats < delay {
+                delay = until_stats;
+            }
         }
+        delay.max(Duration::from_millis(1))
     }
 
     /// Collect into `out` on a scheduled tick at `now`: refreshes only the time on intermediate
     /// ticks, and refreshes system stats (CPU, RAM, volume, battery) only when `cfg.interval`
-    /// has elapsed. Returns `false` if paused by `dwmbar-queue*` files.
-    pub fn collect_scheduled_into(&mut self, now: Instant, out: &mut String) -> bool {
-        if self.is_queued() {
-            return false;
-        }
+    /// has elapsed.
+    pub fn collect_scheduled_into(&mut self, now: Instant, out: &mut String) {
         let stats_due = !self.has_stats
             || self
                 .next_stats_at
@@ -1322,74 +1261,20 @@ impl<D: BarDataSource> BarCollector<D> {
         if stats_due {
             self.refresh_stats();
             let next = match self.next_stats_at {
+                Some(prev_due) if prev_due > now + STATS_SCHEDULE_LEAD => prev_due,
                 Some(prev_due) if prev_due + self.cfg.interval > now => prev_due + self.cfg.interval,
                 _ => now + self.cfg.interval,
             };
             self.next_stats_at = Some(next);
         }
         self.format_with_current_date(out);
-        true
     }
 
-    /// Scheduled tick variant returning an owned `Option<String>`.
-    pub fn collect_scheduled(&mut self, now: Instant) -> Option<String> {
+    /// Scheduled tick variant returning an owned `String`.
+    pub fn collect_scheduled(&mut self, now: Instant) -> String {
         let mut out = String::with_capacity(64);
-        if self.collect_scheduled_into(now, &mut out) {
-            Some(out)
-        } else {
-            None
-        }
-    }
-}
-
-/// Lightweight pure-Rust X11 connection dedicated to setting `XA_WM_NAME` on the X11 root window.
-pub struct RootNameWriter {
-    conn: RustConnection,
-    root: u32,
-}
-
-impl RootNameWriter {
-    /// Open an X11 display connection for setting the root window name.
-    pub fn connect(display_name: Option<&str>) -> Option<Self> {
-        let dpy_arg = display_name.filter(|s| !s.is_empty());
-        let (conn, screen_num) = RustConnection::connect(dpy_arg).ok()?;
-        let root = conn.setup().roots[screen_num].root;
-        Some(Self { conn, root })
-    }
-
-    fn send_wm_name(&self, text: &str) {
-        if text.contains('\0') {
-            let sanitized = text.replace('\0', "");
-            let _ = self.conn.change_property8(
-                PropMode::REPLACE,
-                self.root,
-                AtomEnum::WM_NAME,
-                AtomEnum::STRING,
-                sanitized.as_bytes(),
-            );
-        } else {
-            let _ = self.conn.change_property8(
-                PropMode::REPLACE,
-                self.root,
-                AtomEnum::WM_NAME,
-                AtomEnum::STRING,
-                text.as_bytes(),
-            );
-        }
-    }
-
-    /// Update the X11 root window `WM_NAME` property (`xsetroot -name`) and flush asynchronously
-    /// without an extra X11 round-trip. Ideal for continuous update loops.
-    pub fn set_name_async(&self, text: &str) {
-        self.send_wm_name(text);
-        let _ = self.conn.flush();
-    }
-
-    /// Update the X11 root window `WM_NAME` property (`xsetroot -name`) and sync with the X server.
-    pub fn set_name(&self, text: &str) {
-        self.send_wm_name(text);
-        // Round-trip sync so short-lived invocations (e.g. `dwmbar --once`) commit before exit.
-        let _ = self.conn.get_input_focus().ok().and_then(|c| c.reply().ok());
+        self.collect_scheduled_into(now, &mut out);
+        out
     }
 }
 
@@ -1421,58 +1306,4 @@ pub fn duration_until_next_tick(time_interval: Duration, stats_interval: Duratio
         });
     }
     step
-}
-
-/// Run the continuous status bar update loop using a zero-wakeup [`StopSignal`].
-/// Refreshes only the time every `cfg.time_interval` (default 1s) and refreshes system stats
-/// (CPU, RAM, volume, battery) every `cfg.interval` (default 5s).
-pub fn run_bar_loop_with_signal(
-    display_name: Option<String>,
-    cfg: BarConfig,
-    stop: Arc<StopSignal>,
-) {
-    let Some(writer) = RootNameWriter::connect(display_name.as_deref()) else {
-        return;
-    };
-    let stats_interval = cfg.interval;
-    let time_interval = cfg.time_interval;
-    let mut collector = BarCollector::new(cfg, SystemBarDataSource::new());
-    let mut status_buf = String::with_capacity(64);
-    let mut last_status = String::with_capacity(64);
-
-    while !stop.is_stopped() {
-        let now = Instant::now();
-        if collector.collect_scheduled_into(now, &mut status_buf) && status_buf != last_status {
-            writer.set_name_async(&status_buf);
-            last_status.clear();
-            last_status.push_str(&status_buf);
-        }
-        let sleep_dur = duration_until_next_tick(time_interval, stats_interval);
-        if stop.wait_timeout(sleep_dur) {
-            break;
-        }
-    }
-}
-
-/// Run the continuous status bar update loop until `stop` becomes `true`.
-pub fn run_bar_loop(display_name: Option<String>, cfg: BarConfig, stop: Arc<AtomicBool>) {
-    let Some(writer) = RootNameWriter::connect(display_name.as_deref()) else {
-        return;
-    };
-    let stats_interval = cfg.interval;
-    let time_interval = cfg.time_interval;
-    let mut collector = BarCollector::new(cfg, SystemBarDataSource::new());
-    let mut status_buf = String::with_capacity(64);
-    let mut last_status = String::with_capacity(64);
-
-    while !stop.load(Ordering::Relaxed) {
-        let now = Instant::now();
-        if collector.collect_scheduled_into(now, &mut status_buf) && status_buf != last_status {
-            writer.set_name_async(&status_buf);
-            last_status.clear();
-            last_status.push_str(&status_buf);
-        }
-        let sleep_dur = duration_until_next_tick(time_interval, stats_interval);
-        interruptible_sleep(sleep_dur, &stop);
-    }
 }

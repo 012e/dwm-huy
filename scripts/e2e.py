@@ -202,7 +202,7 @@ def run_cli_checks(dwm_bin: Path, display_name: str) -> None:
     assert r_ver.returncode == 1 and "dwm-6.8" in r_ver.stderr, f"Unexpected -v output: {r_ver}"
 
     r_bad = subprocess.run([str(dwm_bin), "--bogus"], capture_output=True, text=True)
-    assert r_bad.returncode == 1 and "usage: dwm [-v]" in r_bad.stderr, f"Unexpected usage output: {r_bad}"
+    assert r_bad.returncode == 1 and "usage: dwm [-v | --status]" in r_bad.stderr, f"Unexpected usage output: {r_bad}"
 
     bad_env = os.environ.copy()
     bad_env["DISPLAY"] = ":254"
@@ -939,11 +939,10 @@ def main() -> int:
 
     cargo = resolve_cargo()
     if not args.no_build:
-        subprocess.run([cargo, "build", "--release", "--bin", "dwm", "--bin", "dwmbar"], check=True, cwd=REPO_ROOT)
+        subprocess.run([cargo, "build", "--release", "--bin", "dwm"], check=True, cwd=REPO_ROOT)
         subprocess.run([cargo, "test", "--test", "live_x11", "--no-run"], check=True, cwd=REPO_ROOT)
 
     dwm_bin = REPO_ROOT / "target" / "release" / "dwm"
-    dwmbar_bin = REPO_ROOT / "target" / "release" / "dwmbar"
     if not dwm_bin.exists():
         print(f"Error: {dwm_bin} does not exist. Build first or omit --no-build.", file=sys.stderr)
         return 1
@@ -1066,13 +1065,11 @@ def main() -> int:
                 check=True,
             )
 
-            # 0b. Verify Rust dwmbar binary (--once --stdout and live X11 root update)
-            if dwmbar_bin.exists():
-                r_bar = subprocess.run([str(dwmbar_bin), "--once", "--stdout"], capture_output=True, text=True, check=True)
-                out = r_bar.stdout.strip()
-                assert out.startswith("| ") and out.endswith(" |") and out.count("|") == 5, f"Unexpected dwmbar output: {out!r}"
-                subprocess.run([str(dwmbar_bin), "--once"], env={**os.environ, "DISPLAY": display}, check=True)
-                print(f"0b. Rust dwmbar --once verified: {out}")
+            # 0b. Verify built-in status bar collector via `dwm --status`
+            r_bar = subprocess.run([str(dwm_bin), "--status"], capture_output=True, text=True, check=True)
+            out = r_bar.stdout.strip()
+            assert out.startswith("| ") and out.endswith(" |") and out.count("|") == 5, f"Unexpected dwm --status output: {out!r}"
+            print(f"0b. Built-in dwm --status verified: {out}")
 
             # Pre-create windows BEFORE launching dwm to exercise scan()
             libX11, _, _, _, XSetWindowAttributes, _, _, _, _, _ = load_x11_and_xtest()

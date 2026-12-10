@@ -6,9 +6,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use chrono::{Local, Timelike};
-
-use crate::bar::{self, BarConfig, StopSignal};
+use crate::bar::{BarConfig, StopSignal};
 use crate::util;
 
 /// Configuration for the built-in Rust autostart sequence.
@@ -34,8 +32,6 @@ pub struct AutostartConfig {
     pub delayed_cmds: Vec<Vec<String>>,
     /// Optional Python script filename inside the dwm data dir launched via `uv run <path>`.
     pub device_sound_script: Option<String>,
-    /// Local 24-hour threshold at/after which the sleep-time reminder fires (default: `Some(23)`).
-    pub sleep_notifier_hour: Option<u32>,
 }
 
 fn svec(items: &[&str]) -> Vec<String> {
@@ -69,7 +65,6 @@ impl Default for AutostartConfig {
                 ]),
             ],
             device_sound_script: Some("play-sound-on-connect.py".to_string()),
-            sleep_notifier_hour: Some(23),
         }
     }
 }
@@ -141,12 +136,6 @@ pub fn build_delayed_commands(
     cmds
 }
 
-/// Return `true` when `hour` (0..=23) is at or past the bedtime notification threshold.
-#[inline]
-pub const fn is_sleep_time(hour: u32, threshold: u32) -> bool {
-    hour >= threshold
-}
-
 /// Command execution abstraction for deterministic unit testing of autostart sequences.
 pub trait CommandRunner {
     fn spawn_detached(&mut self, argv: &[String]);
@@ -174,24 +163,6 @@ pub fn run_chained_command<R: CommandRunner>(runner: &mut R, first: &[String], s
     }
 }
 
-/// Execute one step of the sleep-time reminder check; returns `true` if notifications were triggered.
-pub fn sleep_notifier_step<R: CommandRunner>(
-    runner: &mut R,
-    current_hour: u32,
-    threshold: u32,
-) -> bool {
-    if !is_sleep_time(current_hour, threshold) {
-        return false;
-    }
-    let _ = runner.spawn_wait_ok(&[
-        "notify-send".to_string(),
-        "Good night".to_string(),
-        "It's time to sleep".to_string(),
-    ]);
-    runner.spawn_detached(&["sound".to_string()]);
-    true
-}
-
 /// Handle managing background threads spawned by the built-in Rust autostart sequence.
 /// Dropping or calling [`AutostartHandle::stop`] cleanly signals all threads to terminate.
 pub struct AutostartHandle {
@@ -200,8 +171,7 @@ pub struct AutostartHandle {
 }
 
 impl AutostartHandle {
-    /// Signal all background autostart threads (bar, delayed launcher, sleep notifier) to stop
-    /// and join them.
+    /// Signal all background autostart threads to stop and join them.
     pub fn stop(&mut self) {
         self.stop.stop();
         for handle in self.threads.drain(..) {
@@ -217,12 +187,13 @@ impl Drop for AutostartHandle {
 }
 
 /// Launch the built-in Rust autostart sequence (immediate commands, chained commands,
-/// status bar loop, delayed commands, and sleep-time notifier).
+/// and delayed commands). The built-in status bar is driven directly by
+/// [`crate::wm::WindowManager`] on its main X11 event loop.
 pub fn launch_builtin_autostart(
     cfg: &AutostartConfig,
     home: Option<PathBuf>,
     data_dir: Option<PathBuf>,
-    display_name: Option<String>,
+    _display_name: Option<String>,
 ) -> AutostartHandle {
     let stop = Arc::new(StopSignal::new());
     let mut threads = Vec::new();
@@ -248,17 +219,7 @@ pub fn launch_builtin_autostart(
         }));
     }
 
-    // 3. Built-in Rust status bar thread
-    if cfg.enable_bar {
-        let bar_cfg = cfg.bar.clone();
-        let stop_flag = Arc::clone(&stop);
-        let dpy_name = display_name;
-        threads.push(thread::spawn(move || {
-            bar::run_bar_loop_with_signal(dpy_name, bar_cfg, stop_flag);
-        }));
-    }
-
-    // 4. Delayed commands (e.g. after 3s: copyq, dunst, picom, ghostty, play-sound-on-connect.py)
+    // 3. Delayed commands (e.g. after 3s: copyq, dunst, picom, ghostty, play-sound-on-connect.py)
     let delayed_cmds = build_delayed_commands(cfg, data_dir.as_deref());
     if !delayed_cmds.is_empty() {
         let delay = cfg.delayed_wait;
@@ -268,32 +229,6 @@ pub fn launch_builtin_autostart(
                 let mut r = SystemCommandRunner;
                 for cmd in &delayed_cmds {
                     r.spawn_detached(cmd);
-                }
-            }
-        }));
-    }
-
-    // 5. Sleep-time notifier thread
-    if let Some(threshold) = cfg.sleep_notifier_hour {
-        let stop_flag = Arc::clone(&stop);
-        threads.push(thread::spawn(move || {
-            let mut r = SystemCommandRunner;
-            let mut in_sleep_alert = false;
-            while !stop_flag.is_stopped() {
-                let hour = Local::now().hour();
-                if in_sleep_alert || is_sleep_time(hour, threshold) {
-                    in_sleep_alert = true;
-                    let _ = r.spawn_wait_ok(&[
-                        "notify-send".to_string(),
-                        "Good night".to_string(),
-                        "It's time to sleep".to_string(),
-                    ]);
-                    r.spawn_detached(&["sound".to_string()]);
-                    if stop_flag.wait_timeout(Duration::from_secs(1)) {
-                        break;
-                    }
-                } else if stop_flag.wait_timeout(Duration::from_secs(20)) {
-                    break;
                 }
             }
         }));
