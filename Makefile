@@ -11,7 +11,7 @@ CARGO ?= $(shell command -v cargo 2>/dev/null || echo $(USER_HOME)/.cargo/bin/ca
 RUN_CARGO = $(if $(SUDO_USER),sudo -u $(SUDO_USER) env HOME="$(USER_HOME)" PATH="$(USER_HOME)/.cargo/bin:$$PATH" "$(CARGO)","$(CARGO)")
 
 all:
-	$(RUN_CARGO) build --release --bin dwm --bin dmenu --bin stest
+	$(RUN_CARGO) build --release --bin dwm --bin dmenu --bin stest --bin capture-menu --bin ocr-select --bin tpop
 
 dwm:
 	$(RUN_CARGO) build --release --bin dwm
@@ -21,6 +21,15 @@ dmenu:
 
 stest:
 	$(RUN_CARGO) build --release --bin stest
+
+capture-menu:
+	$(RUN_CARGO) build --release --bin capture-menu
+
+ocr-select:
+	$(RUN_CARGO) build --release --bin ocr-select
+
+tpop:
+	$(RUN_CARGO) build --release --bin tpop
 
 transient:
 	$(RUN_CARGO) build --release --bin transient
@@ -44,12 +53,21 @@ clean:
 install: all
 	mkdir -p ${DESTDIR}${PREFIX}/bin
 	cp -f target/release/dwm target/release/dmenu target/release/stest \
-		dmenu/sh/dmenu_path dmenu/sh/dmenu_run ${DESTDIR}${PREFIX}/bin/
+		target/release/capture-menu target/release/ocr-select target/release/tpop \
+		dmenu/sh/dmenu_path dmenu/sh/dmenu_run \
+		bin/ghosttmux bin/remapkey bin/volume bin/brightness ${DESTDIR}${PREFIX}/bin/
 	chmod 755 ${DESTDIR}${PREFIX}/bin/dwm \
 		${DESTDIR}${PREFIX}/bin/dmenu \
 		${DESTDIR}${PREFIX}/bin/stest \
+		${DESTDIR}${PREFIX}/bin/capture-menu \
+		${DESTDIR}${PREFIX}/bin/ocr-select \
+		${DESTDIR}${PREFIX}/bin/tpop \
 		${DESTDIR}${PREFIX}/bin/dmenu_path \
-		${DESTDIR}${PREFIX}/bin/dmenu_run
+		${DESTDIR}${PREFIX}/bin/dmenu_run \
+		${DESTDIR}${PREFIX}/bin/ghosttmux \
+		${DESTDIR}${PREFIX}/bin/remapkey \
+		${DESTDIR}${PREFIX}/bin/volume \
+		${DESTDIR}${PREFIX}/bin/brightness
 	mkdir -p ${DESTDIR}${MANPREFIX}/man1
 	sed "s/VERSION/${VERSION}/g" < dwm.1 > ${DESTDIR}${MANPREFIX}/man1/dwm.1
 	sed "s/VERSION/${DMENU_VERSION}/g" < dmenu/man/dmenu.1 > ${DESTDIR}${MANPREFIX}/man1/dmenu.1
@@ -67,8 +85,15 @@ uninstall:
 	rm -f ${DESTDIR}${PREFIX}/bin/dwm \
 		${DESTDIR}${PREFIX}/bin/dmenu \
 		${DESTDIR}${PREFIX}/bin/stest \
+		${DESTDIR}${PREFIX}/bin/capture-menu \
+		${DESTDIR}${PREFIX}/bin/ocr-select \
+		${DESTDIR}${PREFIX}/bin/tpop \
 		${DESTDIR}${PREFIX}/bin/dmenu_path \
 		${DESTDIR}${PREFIX}/bin/dmenu_run \
+		${DESTDIR}${PREFIX}/bin/ghosttmux \
+		${DESTDIR}${PREFIX}/bin/remapkey \
+		${DESTDIR}${PREFIX}/bin/volume \
+		${DESTDIR}${PREFIX}/bin/brightness \
 		${DESTDIR}${MANPREFIX}/man1/dwm.1 \
 		${DESTDIR}${MANPREFIX}/man1/dmenu.1 \
 		${DESTDIR}${MANPREFIX}/man1/stest.1
@@ -76,4 +101,4 @@ uninstall:
 		rm -f "$(USER_HOME)/.local/share/dwm"; \
 	fi
 
-.PHONY: all dwm dmenu stest transient test e2e bench spawn clean install uninstall
+.PHONY: all dwm dmenu stest capture-menu ocr-select tpop transient test e2e bench spawn clean install uninstall

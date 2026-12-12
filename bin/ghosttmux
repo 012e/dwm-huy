@@ -1,0 +1,2 @@
+#!/bin/sh
+exec ghostty "$@" -e sh -c 's="$$"; trap "tmux kill-session -t \"=$s\" 2>/dev/null" HUP TERM; tmux new-session -s "$s"'

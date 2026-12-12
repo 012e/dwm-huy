@@ -21,9 +21,9 @@ Installs `dmenu`, enables login auto-start, and starts the background bare-`Win`
 ## Build from source
 
 ```sh
-cargo build --release        # build dwm, dmenu, and stest
+cargo build --release        # build dwm, dmenu, stest, capture-menu, ocr-select, and tpop
 cargo test --workspace       # run workspace tests
-python3 scripts/install.py   # build & install dwm, dmenu, stest, scripts, and man pages (Linux)
+python3 scripts/install.py   # build & install binaries, helper scripts (bin/), and man pages (Linux)
 ```
 
 ## License

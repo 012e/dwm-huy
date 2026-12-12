@@ -19,3 +19,6 @@ x11rb = { version = "0.14" }
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[package.metadata.dist]
+dist = false

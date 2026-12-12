@@ -1,0 +1,21 @@
+[package]
+name = "tpop"
+version = "0.1.0"
+edition = "2021"
+description = "Per-window persistent tmux popup session manager"
+license = "MIT"
+
+[[bin]]
+name = "tpop"
+path = "src/main.rs"
+
+[dependencies]
+thiserror = "1.0.57"
+color-eyre = "0.6"
+clap = { version = "4.5.1", features = ["derive"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[package.metadata.dist]
+dist = false

@@ -225,6 +225,16 @@ pub fn validate(config: &mut Config) -> CompResult<()> {
     if CLAP_FLAGS.occurrences_of("run") >= 1 {
         config.run_mode = true;
     }
+    if let Some(session) = CLAP_FLAGS.value_of("tmux_session") {
+        let trimmed = session.trim();
+        if trimmed.is_empty() {
+            return Die::stderr("--tmux-session: Session name cannot be empty".to_owned());
+        }
+        config.tmux_session = Some(trimmed.to_owned());
+    }
+    if CLAP_FLAGS.occurrences_of("no_tmux") >= 1 {
+        config.tmux_session = None;
+    }
 
     // render_minheight
     if let Some(minheight) = CLAP_FLAGS.value_of("render_minheight") {

@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if ! command -v pamixer >/dev/null 2>&1; then
+  echo "pamixer needs to be installed" >&2
+  exit 1
+fi
+
+volume_info() {
+  local volume muted
+  volume=$(pamixer --get-volume)
+  muted=$(pamixer --get-mute)
+  if [[ "$muted" == "true" ]]; then
+    echo "muted"
+    return 0
+  fi
+  echo "$volume"
+}
+
+if [[ $# -eq 0 ]]; then
+  volume_info
+  exit 0
+fi
+
+action=$1
+case "$action" in
+  up)
+    pamixer --increase 5 --allow-boost
+    volume_info
+    ;;
+  down)
+    pamixer --decrease 5 --allow-boost
+    volume_info
+    ;;
+  reset)
+    pamixer --unmute
+    pamixer --set-volume 100
+    volume_info
+    ;;
+  toggle)
+    pamixer --toggle-mute
+    volume_info
+    ;;
+  *)
+    echo "Usage: $(basename "$0") [up|down|reset|toggle]" >&2
+    exit 1
+    ;;
+esac
+
+if command -v dunstify >/dev/null 2>&1; then
+  if [[ "$(pamixer --get-mute)" == "true" ]]; then
+    dunstify -a progress_bar -t 1000 -h string:x-dunst-stack-tag:volume -h int:value:"$(pamixer --get-volume)" "Volume" --hints="string:hlcolor:#cc241d"
+  else
+    dunstify -a progress_bar -t 1000 -h string:x-dunst-stack-tag:volume -h int:value:"$(pamixer --get-volume)" "Volume"
+  fi
+fi

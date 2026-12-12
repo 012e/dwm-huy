@@ -149,6 +149,9 @@ pub struct Config {
     /// Built-in launcher mode on Unix: discover cached `$PATH` executables and spawn the
     /// selected command directly without `dmenu_run` / `dmenu_path` shell scripts.
     pub run_mode: bool,
+    /// Optional tmux session name for spawning `--run` commands on Unix (default: `"run"`).
+    /// When `None` (or if `tmux` is unavailable), commands are spawned detached directly.
+    pub tmux_session: Option<String>,
 }
 
 impl Config {
@@ -269,6 +272,13 @@ impl ConfigDefault {
     pub fn run_mode() -> bool {
         false
     }
+    pub fn tmux_session() -> Option<String> {
+        if cfg!(unix) {
+            Some("run".to_owned())
+        } else {
+            None
+        }
+    }
 }
 
 impl Default for Config {
@@ -302,6 +312,7 @@ impl Default for Config {
             daemon_mode: None,
             grab_winkey: ConfigDefault::grab_winkey(),
             run_mode: ConfigDefault::run_mode(),
+            tmux_session: ConfigDefault::tmux_session(),
         }
     }
 }

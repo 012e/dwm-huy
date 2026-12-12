@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+import os
+import subprocess
+import sys
+from abc import ABC, abstractmethod
+
+
+def is_wayland() -> bool:
+    return os.environ.get("XDG_SESSION_TYPE") == "wayland"
+
+
+def get_screen_name() -> str:
+    out = subprocess.check_output(["xrandr", "-q"], text=True)
+    for line in out.splitlines():
+        if " connected" in line:
+            return line.split()[0]
+    raise RuntimeError("No connected xrandr display found")
+
+
+class BrightnessSetter(ABC):
+    @abstractmethod
+    def _max_relative_brightness(self) -> float:
+        pass
+
+    @abstractmethod
+    def _get_current_relative_brightness(self) -> float:
+        pass
+
+    def get_brightness(self) -> float:
+        return self._get_current_relative_brightness() / self._max_relative_brightness()
+
+    @abstractmethod
+    def set_brightness(self, new_brightness: float) -> None:
+        pass
+
+    def increase_brightness(self, step: float) -> None:
+        self.set_brightness(self.get_brightness() + step)
+
+    def decrease_brightness(self, step: float) -> None:
+        self.set_brightness(self.get_brightness() - step)
+
+
+class WaylandBrightness(BrightnessSetter):
+    def _max_relative_brightness(self) -> float:
+        return int(subprocess.check_output(["brightnessctl", "max"], text=True).strip())
+
+    def _get_current_relative_brightness(self) -> float:
+        return int(subprocess.check_output(["brightnessctl", "get"], text=True).strip())
+
+    def set_brightness(self, new_brightness: float) -> None:
+        clamped = min(max(new_brightness, 0.0), 1.0)
+        percent = int(round(clamped * 100))
+        subprocess.run(["brightnessctl", "set", f"{percent}%"], check=True)
+
+
+class X11Brightness(BrightnessSetter):
+    def __init__(self) -> None:
+        self.screen_name = get_screen_name()
+
+    def _max_relative_brightness(self) -> float:
+        return 1.0
+
+    def _get_current_relative_brightness(self) -> float:
+        out = subprocess.check_output(["xrandr", "--verbose"], text=True)
+        for line in out.splitlines():
+            if "brightness:" in line.lower():
+                return float(line.split()[-1])
+        raise RuntimeError("Could not read current brightness from xrandr --verbose")
+
+    def set_brightness(self, new_brightness: float) -> None:
+        clamped = min(max(new_brightness, 0.0), 1.0)
+        subprocess.run(
+            ["xrandr", "--output", self.screen_name, "--brightness", f"{clamped:.2f}"],
+            check=True,
+        )
+
+
+def notify(brightness: float) -> None:
+    value = int(round(min(max(brightness, 0.0), 1.0) * 100))
+    subprocess.run(
+        [
+            "notify-send",
+            "-a",
+            "progress_bar",
+            "-t",
+            "1000",
+            "-h",
+            f"int:value:{value}",
+            "Brightness",
+        ],
+        check=False,
+    )
+
+
+def invalid_brightness(brightness: float) -> bool:
+    return brightness < 0 or brightness > 1
+
+
+def main() -> None:
+    step = 0.1
+    setter: BrightnessSetter = WaylandBrightness() if is_wayland() else X11Brightness()
+
+    if len(sys.argv) == 1:
+        print(setter._get_current_relative_brightness())
+        sys.exit(0)
+
+    match sys.argv[1]:
+        case "up":
+            setter.increase_brightness(step)
+            notify(setter.get_brightness())
+        case "down":
+            setter.decrease_brightness(step)
+            notify(setter.get_brightness())
+        case "set":
+            if len(sys.argv) <= 2:
+                print("Missing argument: new brightness", file=sys.stderr)
+                sys.exit(1)
+            new_brightness = float(sys.argv[2])
+            if invalid_brightness(new_brightness):
+                print("Invalid brightness:", sys.argv[2], file=sys.stderr)
+                sys.exit(1)
+            setter.set_brightness(new_brightness)
+        case _:
+            print("Invalid action:", sys.argv[1], file=sys.stderr)
+            sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

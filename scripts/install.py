@@ -64,6 +64,12 @@ def build_binaries(user_home: Path, dry_run: bool) -> None:
         "dmenu",
         "--bin",
         "stest",
+        "--bin",
+        "capture-menu",
+        "--bin",
+        "ocr-select",
+        "--bin",
+        "tpop",
     ]
     if sudo_user and os.geteuid() == 0:
         cargo_bin = str(user_home / ".cargo" / "bin")
@@ -127,7 +133,20 @@ def main() -> int:
     autostart_target = REPO_ROOT / "autostart"
     sudo_user = os.environ.get("SUDO_USER")
 
-    bin_names = ["dwm", "dmenu", "stest", "dmenu_path", "dmenu_run"]
+    bin_names = [
+        "dwm",
+        "dmenu",
+        "stest",
+        "capture-menu",
+        "ocr-select",
+        "tpop",
+        "dmenu_path",
+        "dmenu_run",
+        "ghosttmux",
+        "remapkey",
+        "volume",
+        "brightness",
+    ]
     man_names = ["dwm.1", "dmenu.1", "stest.1"]
 
     if args.uninstall:
@@ -158,8 +177,15 @@ def main() -> int:
         (REPO_ROOT / "target" / "release" / "dwm", bin_dir / "dwm"),
         (REPO_ROOT / "target" / "release" / "dmenu", bin_dir / "dmenu"),
         (REPO_ROOT / "target" / "release" / "stest", bin_dir / "stest"),
+        (REPO_ROOT / "target" / "release" / "capture-menu", bin_dir / "capture-menu"),
+        (REPO_ROOT / "target" / "release" / "ocr-select", bin_dir / "ocr-select"),
+        (REPO_ROOT / "target" / "release" / "tpop", bin_dir / "tpop"),
         (REPO_ROOT / "dmenu" / "sh" / "dmenu_path", bin_dir / "dmenu_path"),
         (REPO_ROOT / "dmenu" / "sh" / "dmenu_run", bin_dir / "dmenu_run"),
+        (REPO_ROOT / "bin" / "ghosttmux", bin_dir / "ghosttmux"),
+        (REPO_ROOT / "bin" / "remapkey", bin_dir / "remapkey"),
+        (REPO_ROOT / "bin" / "volume", bin_dir / "volume"),
+        (REPO_ROOT / "bin" / "brightness", bin_dir / "brightness"),
     ]
 
     for src, _ in install_sources:
@@ -182,7 +208,7 @@ def main() -> int:
         run_cmd(as_user + ["rm", "-f", str(autostart_link)], dry_run=args.dry_run)
         run_cmd(as_user + ["ln", "-s", str(autostart_target), str(autostart_link)], dry_run=args.dry_run)
 
-    print(f"Installed dwm, dmenu, stest, dmenu_path, and dmenu_run to {bin_dir}")
+    print(f"Installed {', '.join(bin_names)} to {bin_dir}")
     return 0
 
 

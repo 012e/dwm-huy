@@ -410,7 +410,7 @@ impl Default for Config {
         let brightnessup = svec(&["brightness", "up"]);
         let brightnessdown = svec(&["brightness", "down"]);
         let copyqcmd = svec(&["copyq", "toggle"]);
-        let ocr = svec(&["ocr-to-clipboard"]);
+        let ocr = svec(&["ocr-select"]);
         let screenshot = svec(&["capture-menu"]);
         let emoji = svec(&["rofimoji", "--max-recent", "3"]);
 

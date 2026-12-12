@@ -170,3 +170,11 @@ args:
   - run:
       help: Built-in launcher mode (discover cached $PATH executables and spawn selection directly)
       long: run
+  - tmux_session:
+      help: Tmux session name for spawning --run commands (default "run")
+      long: tmux-session
+      takes_value: true
+      value_name: SESSION
+  - no_tmux:
+      help: Spawn --run commands detached directly instead of inside a tmux session
+      long: no-tmux
