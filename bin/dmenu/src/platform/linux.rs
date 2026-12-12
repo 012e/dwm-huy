@@ -864,6 +864,23 @@ const TMUX_FORWARD_ENV: &[&str] = &[
     "LANG",
     "LC_ALL",
 ];
+/// Variables injected by tmux or leaked from a host terminal/snap (e.g. `floatyghostty`) into
+/// the tmux server environment that break or pollute apps launched from `dmenu --run`.
+const TMUX_SCRUB_ENV: &[&str] = &[
+    "TMUX",
+    "TMUX_PANE",
+    "WINDOWID",
+    "GHOSTTY_BIN_DIR",
+    "GHOSTTY_RESOURCES_DIR",
+    "GHOSTTY_SHELL_FEATURES",
+    "GHOSTTY_SURFACE_ID",
+    "GDK_PIXBUF_MODULE_FILE",
+    "GDK_PIXBUF_MODULEDIR",
+    "GTK_PATH",
+    "TERMINFO",
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
+];
 
 fn tmux_window_name(cmdline: &str) -> String {
     let mut name = String::new();
@@ -924,6 +941,39 @@ fn push_tmux_env_args(cmd: &mut Command) {
             }
         }
     }
+    if let Ok(val) = std::env::var("LD_LIBRARY_PATH") {
+        if !val.is_empty() {
+            cmd.arg("-e").arg(format!("LD_LIBRARY_PATH={}", val));
+        }
+    }
+}
+
+fn should_scrub_ld_library_path() -> bool {
+    std::env::var("LD_LIBRARY_PATH")
+        .map(|v| v.is_empty())
+        .unwrap_or(true)
+}
+
+fn push_tmux_shell_command(cmd: &mut Command, shell: &str, safe_cmd: &str) {
+    cmd.arg("env");
+    for key in TMUX_SCRUB_ENV {
+        cmd.arg("-u").arg(key);
+    }
+    if should_scrub_ld_library_path() {
+        cmd.arg("-u").arg("LD_LIBRARY_PATH");
+    }
+    // Run the command with the user's default shell, then exec an interactive default shell
+    // so the pane stays live for inspection/follow-up commands (no "Pane is dead").
+    // Trapping INT in the POSIX wrapper lets Ctrl-C interrupt the running command while
+    // still dropping into the interactive default shell afterwards.
+    cmd.args([
+        "/bin/sh",
+        "-c",
+        r#"trap ":" INT; "$1" -c "$2"; exec "$1""#,
+        "_",
+        shell,
+        safe_cmd,
+    ]);
 }
 
 fn select_dead_windows_to_prune(list_output: &str, max_dead: usize) -> Vec<String> {
@@ -1024,13 +1074,13 @@ fn spawn_command_in_tmux_with_socket(
     // Avoid passing standalone ";" as an argv token, which tmux parses as a command separator.
     let safe_cmd = if trimmed == ";" { " ;" } else { trimmed };
     let hook_cmd = format!(
-        "set-option -w remain-on-exit on ; set-option -w {} 1 ; set-hook -u {}",
+        "set-option -w {} 1 ; set-hook -u {}",
         TMUX_DMENU_WINDOW_TAG, TMUX_DMENU_HOOK_SLOT
     );
 
-    // Fast path: session already exists. Install a one-shot session hook so `remain-on-exit on`
-    // and `@dmenu_run 1` apply synchronously only to this newly created background window
-    // (even for instant exits), without affecting windows opened manually in the session later.
+    // Fast path: session already exists. Install a one-shot session hook so `@dmenu_run 1`
+    // applies only to this newly created background window, without affecting windows opened
+    // manually in the session later.
     let mut existing = tmux_command(socket);
     existing.args([
         "set-hook",
@@ -1047,7 +1097,7 @@ fn spawn_command_in_tmux_with_socket(
         &win_name,
     ]);
     push_tmux_env_args(&mut existing);
-    existing.arg(&shell).arg("-c").arg(safe_cmd);
+    push_tmux_shell_command(&mut existing, &shell, safe_cmd);
 
     if existing.status().is_ok_and(|s| s.success()) {
         prune_dead_tmux_windows(&exact_session, socket, max_dead);
@@ -1055,18 +1105,12 @@ fn spawn_command_in_tmux_with_socket(
     }
 
     // Cold start: create the detached session with our command as its first window and mark only
-    // that window with `remain-on-exit on` and `@dmenu_run 1`.
+    // that window with `@dmenu_run 1`.
     let mut create = tmux_command(socket);
     create.args(["new-session", "-d", "-s", session, "-n", &win_name]);
     push_tmux_env_args(&mut create);
-    create.arg(&shell).arg("-c").arg(safe_cmd).args([
-        ";",
-        "set-option",
-        "-w",
-        "-t",
-        &exact_target,
-        "remain-on-exit",
-        "on",
+    push_tmux_shell_command(&mut create, &shell, safe_cmd);
+    create.args([
         ";",
         "set-option",
         "-w",
@@ -1079,36 +1123,71 @@ fn spawn_command_in_tmux_with_socket(
     create.status().is_ok_and(|s| s.success())
 }
 
-fn spawn_run_command(cmdline: &str, tmux_session: Option<&str>) {
-    if let Some(session) = tmux_session {
-        if spawn_command_in_tmux_with_socket(cmdline, session, None, TMUX_MAX_DEAD_WINDOWS) {
-            return;
-        }
+fn spawn_simple_executable_detached(cmdline: &str) -> bool {
+    let trimmed = cmdline.trim();
+    if !is_simple_executable(trimmed) {
+        return false;
     }
-    spawn_command_detached(cmdline);
+    let mut cmd = Command::new(trimmed);
+    for key in TMUX_SCRUB_ENV {
+        cmd.env_remove(key);
+    }
+    if should_scrub_ld_library_path() {
+        cmd.env_remove("LD_LIBRARY_PATH");
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .is_ok()
 }
 
-fn spawn_command_detached(cmdline: &str) {
+fn spawn_shell_command_detached(cmdline: &str) {
+    let shell = user_shell();
+    let mut cmd = Command::new(shell);
+    for key in TMUX_SCRUB_ENV {
+        cmd.env_remove(key);
+    }
+    if should_scrub_ld_library_path() {
+        cmd.env_remove("LD_LIBRARY_PATH");
+    }
+    let _ = cmd
+        .arg("-c")
+        .arg(cmdline)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn();
+}
+
+fn spawn_run_command_with_socket(
+    cmdline: &str,
+    tmux_session: Option<&str>,
+    socket: Option<&str>,
+    max_dead: usize,
+) {
     let trimmed = cmdline.trim();
     if trimmed.is_empty() {
         return;
     }
-    if is_simple_executable(trimmed)
-        && Command::new(trimmed)
-            .stdin(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .is_ok()
-    {
+    // Launch plain standalone executables (e.g. GUI apps like `ghostty`, `firefox`)
+    // detached directly instead of inside a tmux pane. Shell commands, pipelines,
+    // commands with arguments, and shell aliases/functions still run in tmux.
+    if spawn_simple_executable_detached(trimmed) {
         return;
     }
-    let shell = user_shell();
-    let _ = Command::new(shell)
-        .arg("-c")
-        .arg(trimmed)
-        .stdin(Stdio::null())
-        .process_group(0)
-        .spawn();
+    if let Some(session) = tmux_session {
+        if spawn_command_in_tmux_with_socket(trimmed, session, socket, max_dead) {
+            return;
+        }
+    }
+    spawn_shell_command_detached(trimmed);
+}
+
+fn spawn_run_command(cmdline: &str, tmux_session: Option<&str>) {
+    spawn_run_command_with_socket(cmdline, tmux_session, None, TMUX_MAX_DEAD_WINDOWS);
 }
 
 pub fn run(config: Config) -> CompResult<()> {
@@ -1484,35 +1563,15 @@ mod tests {
             assert!(status.success());
         }
 
-        // Spawn 4 commands into existing session "floaty" with max_dead = 2.
-        assert!(spawn_command_in_tmux_with_socket(
-            "echo first; echo one",
-            "floaty",
-            Some(&sock),
-            2
-        ));
-        sleep(Duration::from_millis(150));
-        assert!(spawn_command_in_tmux_with_socket(
-            "echo second",
-            "floaty",
-            Some(&sock),
-            2
-        ));
-        sleep(Duration::from_millis(150));
-        assert!(spawn_command_in_tmux_with_socket(
-            "echo third",
-            "floaty",
-            Some(&sock),
-            2
-        ));
-        sleep(Duration::from_millis(150));
+        // Spawn a command into existing session "floaty" that prints output and calls `exit 7`.
+        // The pane should stay alive in the interactive default shell (no "Pane is dead").
         assert!(spawn_command_in_tmux_with_socket(
             "echo fourth; exit 7",
             "floaty",
             Some(&sock),
             2
         ));
-        sleep(Duration::from_millis(250));
+        sleep(Duration::from_millis(600));
 
         // Verify "floaty-extra" was completely untouched (still 1 live window).
         let extra_out = Command::new("tmux")
@@ -1535,7 +1594,8 @@ mod tests {
         assert_eq!(extra_lines.len(), 1);
         assert!(extra_lines[0].ends_with("\t0"));
 
-        // Verify a subsequent user-created window in "floaty" does NOT inherit `remain-on-exit on`.
+        // Verify a subsequent user-created window in "floaty" is not tagged `@dmenu_run` and
+        // closes normally on exit.
         let user_win_status = Command::new("tmux")
             .args([
                 "-L",
@@ -1559,8 +1619,7 @@ mod tests {
         sleep(Duration::from_millis(200));
 
         // Verify "floaty" kept "main-shell" active (background window creation), closed
-        // "user-ephemeral", preserved the latest dmenu window's output/exit code, and pruned
-        // old dead dmenu windows down to max_dead (2).
+        // "user-ephemeral", and kept the dmenu window alive in an interactive shell.
         let floaty_out = Command::new("tmux")
             .args([
                 "-L",
@@ -1569,7 +1628,7 @@ mod tests {
                 "-t",
                 "=floaty",
                 "-F",
-                "#{window_id}\t#{window_name}\t#{pane_dead}\t#{pane_dead_status}\t#{window_active}\t#{@dmenu_run}",
+                "#{window_id}\t#{window_name}\t#{pane_dead}\t#{window_active}\t#{@dmenu_run}",
             ])
             .output()
             .unwrap();
@@ -1578,65 +1637,114 @@ mod tests {
         let floaty_lines: Vec<&str> = floaty_stdout.lines().collect();
         assert!(
             !floaty_stdout.contains("user-ephemeral"),
-            "user window should not have inherited remain-on-exit:\n{}",
-            floaty_stdout
-        );
-        // main-shell + at most 3 dead dmenu windows (2 kept + 1 that exited right after pruning)
-        assert!(
-            floaty_lines.len() <= 4,
-            "expected dead dmenu windows pruned near cap 2, got:\n{}",
+            "user window should have closed normally:\n{}",
             floaty_stdout
         );
         let active_line = floaty_lines
             .iter()
-            .find(|l| l.contains("\t1\t"))
-            .expect("expected active main-shell window in =floaty");
+            .find(|l| l.contains("\tmain-shell\t"))
+            .expect("expected main-shell window in =floaty");
         assert!(
-            active_line.contains("\tmain-shell\t0\t\t1\t"),
+            active_line.ends_with("\tmain-shell\t0\t1\t"),
             "expected main-shell to remain active (background spawns), got: {}",
             active_line
         );
         let fourth_line = floaty_lines
             .iter()
             .find(|l| l.contains("echo fourth; exit 7"))
-            .expect("expected fourth dmenu window in =floaty");
+            .expect("expected dmenu window in =floaty");
         assert!(
-            fourth_line.ends_with("\t1\t7\t0\t1"),
-            "unexpected fourth window line: {}",
+            fourth_line.ends_with("\t0\t0\t1"),
+            "expected dmenu window to remain alive (pane_dead=0, inactive, @dmenu_run=1), got: {}",
             fourth_line
         );
         let fourth_id = fourth_line.split('\t').next().unwrap();
 
-        let pane_out = Command::new("tmux")
+        // Send a follow-up command to verify the interactive default shell is live, then exit
+        // and confirm the window closes cleanly without leaving a dead pane.
+        let send_followup = Command::new("tmux")
             .args([
                 "-L",
                 &sock,
-                "capture-pane",
+                "send-keys",
                 "-t",
                 fourth_id,
-                "-p",
-                "-S",
-                "-",
+                "echo followup_ok",
+                "Enter",
             ])
-            .output()
+            .status()
             .unwrap();
-        assert!(pane_out.status.success());
-        let captured = String::from_utf8_lossy(&pane_out.stdout);
+        assert!(send_followup.success());
+
+        let mut captured = String::new();
+        for _ in 0..40 {
+            let pane_out = Command::new("tmux")
+                .args([
+                    "-L",
+                    &sock,
+                    "capture-pane",
+                    "-t",
+                    fourth_id,
+                    "-p",
+                    "-S",
+                    "-",
+                ])
+                .output()
+                .unwrap();
+            assert!(pane_out.status.success());
+            captured = String::from_utf8_lossy(&pane_out.stdout).into_owned();
+            if captured.contains("fourth") && captured.contains("followup_ok") {
+                break;
+            }
+            sleep(Duration::from_millis(50));
+        }
         assert!(
-            captured.contains("fourth"),
-            "expected command output in pane, got:\n{}",
+            captured.contains("fourth") && captured.contains("followup_ok"),
+            "expected command + follow-up interactive output in pane, got:\n{}",
             captured
         );
 
-        // Also verify cold start into a brand-new session sets remain-on-exit + @dmenu_run
-        // without leaving a persistent after-new-window hook behind.
+        let send_exit = Command::new("tmux")
+            .args(["-L", &sock, "send-keys", "-t", fourth_id, "exit", "Enter"])
+            .status()
+            .unwrap();
+        assert!(send_exit.success());
+        let mut closed = false;
+        for _ in 0..40 {
+            let after_exit = Command::new("tmux")
+                .args([
+                    "-L",
+                    &sock,
+                    "list-windows",
+                    "-t",
+                    "=floaty",
+                    "-F",
+                    "#{window_id}",
+                ])
+                .output()
+                .unwrap();
+            let ids = String::from_utf8_lossy(&after_exit.stdout);
+            if !ids.lines().any(|id| id == fourth_id) {
+                closed = true;
+                break;
+            }
+            sleep(Duration::from_millis(50));
+        }
+        assert!(
+            closed,
+            "expected window {} to close cleanly after `exit`",
+            fourth_id
+        );
+
+        // Also verify cold start into a brand-new session stays alive in the interactive shell
+        // and tags `@dmenu_run 1`.
         assert!(spawn_command_in_tmux_with_socket(
             "echo cold; exit 5",
             "coldstart",
             Some(&sock),
             2
         ));
-        sleep(Duration::from_millis(200));
+        sleep(Duration::from_millis(400));
         let cold_out = Command::new("tmux")
             .args([
                 "-L",
@@ -1645,16 +1753,195 @@ mod tests {
                 "-t",
                 "=coldstart",
                 "-F",
-                "#{window_name}\t#{pane_dead}\t#{pane_dead_status}\t#{@dmenu_run}",
+                "#{window_name}\t#{pane_dead}\t#{@dmenu_run}",
             ])
             .output()
             .unwrap();
         assert!(cold_out.status.success());
         let cold_stdout = String::from_utf8_lossy(&cold_out.stdout);
         assert!(
-            cold_stdout.contains("echo cold; exit 5\t1\t5\t1"),
+            cold_stdout.contains("echo cold; exit 5\t0\t1"),
             "unexpected coldstart window output:\n{}",
             cold_stdout
+        );
+    }
+
+    #[test]
+    fn spawns_simple_binary_detached_and_scrubs_tmux_env_for_shell_commands() {
+        if Command::new("tmux")
+            .arg("-V")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+        {
+            return;
+        }
+
+        struct CleanupGuard {
+            sock: String,
+            dir: PathBuf,
+        }
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                let _ = Command::new("tmux")
+                    .args(["-L", &self.sock, "kill-server"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                let _ = fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        let sock = format!("dmenu-bin-test-{}", std::process::id());
+        let dir = std::env::temp_dir().join(format!("dmenu-bin-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _guard = CleanupGuard {
+            sock: sock.clone(),
+            dir: dir.clone(),
+        };
+
+        let status = Command::new("tmux")
+            .args([
+                "-L",
+                &sock,
+                "new-session",
+                "-d",
+                "-s",
+                "floaty",
+                "-n",
+                "main-shell",
+                "sleep 30",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        // Inject leaked host-terminal env vars into the tmux server's global environment.
+        for (k, v) in [
+            ("GHOSTTY_SURFACE_ID", "0xdeadbeef"),
+            ("GDK_PIXBUF_MODULE_FILE", "/snap/ghostty/fake.cache"),
+            ("WINDOWID", "123456"),
+        ] {
+            let s = Command::new("tmux")
+                .args(["-L", &sock, "set-environment", "-g", k, v])
+                .status()
+                .unwrap();
+            assert!(s.success());
+        }
+
+        // 1. Plain executable should spawn detached directly without creating a tmux window.
+        let marker = dir.join("binary-ran");
+        let bin_path = dir.join("my-gui-bin");
+        fs::write(
+            &bin_path,
+            format!(
+                "#!/bin/sh\nprintf 'TMUX=%s\\nGHOSTTY=%s\\n' \"$TMUX\" \"$GHOSTTY_SURFACE_ID\" > \"{}\"\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        spawn_run_command_with_socket(
+            bin_path.to_str().unwrap(),
+            Some("floaty"),
+            Some(&sock),
+            TMUX_MAX_DEAD_WINDOWS,
+        );
+
+        for _ in 0..40 {
+            if marker.exists() {
+                break;
+            }
+            sleep(Duration::from_millis(50));
+        }
+        assert!(marker.exists(), "expected detached binary to execute");
+        let marker_content = fs::read_to_string(&marker).unwrap();
+        assert_eq!(marker_content, "TMUX=\nGHOSTTY=\n");
+
+        let wins_after_bin = Command::new("tmux")
+            .args([
+                "-L",
+                &sock,
+                "list-windows",
+                "-t",
+                "=floaty",
+                "-F",
+                "#{window_name}",
+            ])
+            .output()
+            .unwrap();
+        assert!(wins_after_bin.status.success());
+        let wins_str = String::from_utf8_lossy(&wins_after_bin.stdout);
+        assert_eq!(
+            wins_str.lines().collect::<Vec<_>>(),
+            vec!["main-shell"],
+            "plain binary should not spawn a tmux window, got:\n{}",
+            wins_str
+        );
+
+        // 2. Shell command (with args/operators) should run in tmux with leaked env scrubbed.
+        let env_marker = dir.join("shell-env");
+        let shell_cmd = format!(
+            "printf 'TMUX=%s\\nPANE=%s\\nGHOSTTY=%s\\nGDK=%s\\nWIN=%s\\n' \"$TMUX\" \"$TMUX_PANE\" \"$GHOSTTY_SURFACE_ID\" \"$GDK_PIXBUF_MODULE_FILE\" \"$WINDOWID\" > \"{}\"",
+            env_marker.display()
+        );
+        spawn_run_command_with_socket(
+            &shell_cmd,
+            Some("floaty"),
+            Some(&sock),
+            TMUX_MAX_DEAD_WINDOWS,
+        );
+
+        for _ in 0..60 {
+            if env_marker.exists() {
+                break;
+            }
+            sleep(Duration::from_millis(50));
+        }
+        assert!(
+            env_marker.exists(),
+            "expected shell command to execute in tmux"
+        );
+        let env_content = fs::read_to_string(&env_marker).unwrap();
+        assert_eq!(
+            env_content, "TMUX=\nPANE=\nGHOSTTY=\nGDK=\nWIN=\n",
+            "expected leaked tmux/terminal env vars to be scrubbed"
+        );
+
+        // 3. Unknown single-word command (e.g. shell alias/function/typo) falls through to tmux.
+        spawn_run_command_with_socket(
+            "dmenu_nonexistent_alias_xyz_12345",
+            Some("floaty"),
+            Some(&sock),
+            TMUX_MAX_DEAD_WINDOWS,
+        );
+        sleep(Duration::from_millis(200));
+        let wins_after_alias = Command::new("tmux")
+            .args([
+                "-L",
+                &sock,
+                "list-windows",
+                "-t",
+                "=floaty",
+                "-F",
+                "#{window_name}\t#{@dmenu_run}",
+            ])
+            .output()
+            .unwrap();
+        assert!(wins_after_alias.status.success());
+        let alias_str = String::from_utf8_lossy(&wins_after_alias.stdout);
+        assert!(
+            alias_str.contains("dmenu_nonexistent_alias_\t1"),
+            "expected non-binary single word to fall through to tmux, got:\n{}",
+            alias_str
         );
     }
 }

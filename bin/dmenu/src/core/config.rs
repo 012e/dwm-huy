@@ -149,8 +149,9 @@ pub struct Config {
     /// Built-in launcher mode on Unix: discover cached `$PATH` executables and spawn the
     /// selected command directly without `dmenu_run` / `dmenu_path` shell scripts.
     pub run_mode: bool,
-    /// Optional tmux session name for spawning `--run` commands on Unix (default: `"run"`).
-    /// When `None` (or if `tmux` is unavailable), commands are spawned detached directly.
+    /// Optional tmux session name for spawning `--run` shell commands on Unix (default: `"run"`).
+    /// Plain standalone executables are always spawned detached directly; shell commands/pipelines
+    /// run in this tmux session when set (falling back to detached if `None` or `tmux` fails).
     pub tmux_session: Option<String>,
 }
 
