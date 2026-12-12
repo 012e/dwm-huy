@@ -2371,6 +2371,7 @@ dependencies = [
  "dwm",
  "image",
  "oar-ocr",
+ "ort",
  "rustix",
  "swash",
  "x11rb 0.14.0",

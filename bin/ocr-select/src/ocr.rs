@@ -1,23 +1,61 @@
-//! Hybrid PP-OCRv6 DBNet++ detection + Tesseract (`vie+eng`) recognition, pure neural
-//! PP-OCRv6 (`oar-ocr` / ONNX Runtime), and dual-pass Tesseract OCR backends.
+//! Pure-ONNX OCR backends for `ocr-select`:
+//! - Default `VieSvtr`: PP-OCRv6 DBNet++ text detection + VieSVTR v7 CTC recognition
+//!   (full Vietnamese + English + ASCII code punctuation, zero external CLI dependencies).
+//! - Pure `PP-OCRv6` (`Tiny`, `Small`, `Medium`) via `oar-ocr` / ONNX Runtime.
 
 use std::env;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
-use std::thread;
+use std::sync::{Arc, LazyLock, Mutex};
 
-use image::RgbImage;
+use image::imageops::{FilterType, resize};
+use image::{Rgb, RgbImage};
+use oar_ocr::core::{ModelSource, load_session};
 use oar_ocr::domain::TextRegion;
 use oar_ocr::domain::tasks::TextDetectionConfig;
 use oar_ocr::oarocr::{OAROCR, OAROCRBuilder};
 use oar_ocr::predictors::TextDetectionPredictor;
 use oar_ocr::processors::BoundingBox;
+use ort::session::Session;
+use ort::value::Tensor;
 
 const HF_PPOCRV6_BASE: &str = "https://huggingface.co/42ailab/PaddleOCR-ONNX/resolve/main";
 const MS_OAR_BASE: &str = "https://www.modelscope.cn/models/greatv/oar-ocr/resolve/master";
+const HF_VIESVTR_BASE: &str = "https://huggingface.co/ngocthua830/viesvtr/resolve/main/weights";
+
+const VIESVTR_DET_FILE: &str = "pp-ocrv6_small_det.onnx";
+const VIESVTR_REC_FILE: &str = "viesvtr_v7.onnx";
+
+mod bundled {
+    include!(concat!(env!("OUT_DIR"), "/bundled_models.rs"));
+}
+
+/// Byte sizes `(det_bytes, rec_bytes)` of the VieSVTR v7 ONNX models embedded at build time.
+pub fn bundled_viesvtr_sizes() -> (usize, usize) {
+    (
+        bundled::BUNDLED_VIESVTR_DET.len(),
+        bundled::BUNDLED_VIESVTR_REC.len(),
+    )
+}
+
+const VIESVTR_HEIGHT: usize = 64;
+const VIESVTR_WIDTH_STRIDE: usize = 4;
+const VIESVTR_MIN_WIDTH: usize = 32;
+const VIESVTR_MAX_WIDTH: usize = 1600;
+const VIESVTR_MAX_BATCH: usize = 8;
+
+/// Exact 229-character VietOCR / VieSVTR v7 output vocabulary (CTC class 0 is blank; class `i`
+/// maps to `VIESVTR_VOCAB[i - 1]`). Covers all 134 Vietnamese accented letters + `đ/Đ`, full
+/// ASCII `a-z`/`A-Z`/`0-9`, space, and all 33 printable ASCII punctuation symbols.
+const VIESVTR_VOCAB_STR: &str = concat!(
+    "aAàÀảẢãÃáÁạẠăĂằẰẳẲẵẴắẮặẶâÂầẦẩẨẫẪấẤậẬbBcCdDđĐeEèÈẻẺẽẼéÉẹẸêÊềỀểỂễỄếẾệỆ",
+    "fFgGhHiIìÌỉỈĩĨíÍịỊjJkKlLmMnNoOòÒỏỎõÕóÓọỌôÔồỒổỔỗỖốỐộỘơƠờỜởỞỡỠớỚợỢpPqQrR",
+    "sStTuUùÙủỦũŨúÚụỤưƯừỪửỬữỮứỨựỰvVwWxXyYỳỲỷỶỹỸýÝỵỴzZ0123456789",
+    "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~ "
+);
+
+static VIESVTR_VOCAB: LazyLock<Vec<char>> = LazyLock::new(|| VIESVTR_VOCAB_STR.chars().collect());
 
 /// Axis-aligned integer rectangle in screen pixel coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -236,62 +274,49 @@ impl WordBox {
     }
 }
 
-/// Selectable OCR model / engine backend.
+/// Selectable ONNX OCR model backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OcrModel {
-    /// PP-OCRv6 DBNet++ text detection + polarity-normalized parallel Tesseract (`vie+eng`)
-    /// recognition. Combines neural dark/light/colored-UI text detection with full Vietnamese
-    /// and English diacritic accuracy; falls back to PP-OCRv6 Small if `tesseract` is absent.
+    /// PP-OCRv6 Small DBNet++ text detection (~9.5 MB) + VieSVTR v7 recognition (~29.3 MB).
+    /// Pure ONNX Runtime with full Vietnamese + English + ASCII symbol accuracy and no external
+    /// CLI dependencies.
     #[default]
-    Hybrid,
+    VieSvtr,
     /// PP-OCRv6 Tiny (~6.2 MB total): fastest neural OCR on CPU (CJK + ASCII/basic Latin).
     PpOcrV6Tiny,
     /// PP-OCRv6 Small (~30 MB total): pure neural OCR (CJK + ASCII/basic Latin).
     PpOcrV6Small,
-    /// PP-OCRv6 Medium (~138 MB total): highest-accuracy pure neural OCR under 200 MB.
+    /// PP-OCRv6 Medium (~138 MB total): highest-accuracy CJK + ASCII neural OCR under 200 MB.
     PpOcrV6Medium,
-    /// System Tesseract CLI (dual-pass light+dark, supports full `vie+eng`, no ONNX models).
-    Tesseract,
 }
 
 impl OcrModel {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.to_ascii_lowercase().as_str() {
-            "hybrid" | "auto" | "vi" | "vie" => Ok(Self::Hybrid),
+            "viesvtr" | "auto" | "vi" | "vie" | "hybrid" => Ok(Self::VieSvtr),
             "tiny" | "v6-tiny" | "ppocrv6-tiny" | "pp-ocrv6-tiny" => Ok(Self::PpOcrV6Tiny),
             "small" | "v6-small" | "ppocrv6-small" | "pp-ocrv6-small" => Ok(Self::PpOcrV6Small),
             "medium" | "v6-medium" | "ppocrv6-medium" | "pp-ocrv6-medium" => {
                 Ok(Self::PpOcrV6Medium)
             }
-            "tesseract" | "tess" => Ok(Self::Tesseract),
             other => Err(format!(
-                "unknown --model '{other}' (expected: hybrid, tiny, small, medium, or tesseract)"
+                "unknown --model '{other}' (expected: viesvtr, tiny, small, or medium)"
             )),
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Hybrid => "Hybrid (PP-OCRv6 + Tesseract)",
+            Self::VieSvtr => "VieSVTR v7 (vi+en)",
             Self::PpOcrV6Tiny => "PP-OCRv6 Tiny",
             Self::PpOcrV6Small => "PP-OCRv6 Small",
             Self::PpOcrV6Medium => "PP-OCRv6 Medium",
-            Self::Tesseract => "Tesseract",
         }
     }
 
-    fn det_model_file(self) -> Option<(&'static str, &'static str)> {
+    fn ppocrv6_files(self) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
         match self {
-            Self::Hybrid | Self::PpOcrV6Small => Some((HF_PPOCRV6_BASE, "pp-ocrv6_small_det.onnx")),
-            Self::PpOcrV6Tiny => Some((MS_OAR_BASE, "pp-ocrv6_tiny_det.onnx")),
-            Self::PpOcrV6Medium => Some((HF_PPOCRV6_BASE, "pp-ocrv6_medium_det.onnx")),
-            Self::Tesseract => None,
-        }
-    }
-
-    fn model_files(self) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
-        match self {
-            Self::Hybrid => None,
+            Self::VieSvtr => None,
             Self::PpOcrV6Tiny => Some((
                 MS_OAR_BASE,
                 "pp-ocrv6_tiny_det.onnx",
@@ -310,7 +335,6 @@ impl OcrModel {
                 "pp-ocrv6_medium_rec.onnx",
                 "ppocrv6_dict.txt",
             )),
-            Self::Tesseract => None,
         }
     }
 }
@@ -318,29 +342,20 @@ impl OcrModel {
 /// Configuration for running OCR.
 #[derive(Debug, Clone)]
 pub struct OcrConfig {
-    /// Selected OCR model/engine (default: Hybrid PP-OCRv6 det + Tesseract `vie+eng`).
+    /// Selected OCR model/engine (default: PP-OCRv6 det + VieSVTR v7 `vi+en`).
     pub model: OcrModel,
     /// Optional override directory containing ONNX model files.
     pub model_dir: Option<PathBuf>,
     /// Minimum word confidence `[0..100]` to keep.
     pub min_conf: f32,
-    /// Tesseract language string passed to `-l` (e.g. `"vie+eng"`). Empty = auto-detect.
-    pub lang: Option<String>,
-    /// Tesseract Page Segmentation Mode (`--psm`). Default: 11 (sparse text for UIs).
-    pub psm: u32,
-    /// Tesseract only: run normal + inverted passes in parallel for light and dark UIs.
-    pub dual_pass: bool,
 }
 
 impl Default for OcrConfig {
     fn default() -> Self {
         Self {
-            model: OcrModel::Hybrid,
+            model: OcrModel::VieSvtr,
             model_dir: None,
             min_conf: 40.0,
-            lang: None,
-            psm: 11,
-            dual_pass: true,
         }
     }
 }
@@ -388,66 +403,44 @@ fn download_file(url: &str, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Ensure the ONNX text-detection model file exists on disk, downloading it once if absent.
-pub fn ensure_det_model_file(
-    model: OcrModel,
-    model_dir: Option<&Path>,
-) -> Result<Option<PathBuf>, String> {
-    let Some((base_url, det_name)) = model.det_model_file() else {
-        return Ok(None);
-    };
-    let dir = model_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(default_model_dir);
-    let det = dir.join(det_name);
-    let exists_nonempty = fs::metadata(&det).is_ok_and(|m| m.len() > 0);
+fn ensure_cached_file(url: &str, dest: &Path) -> Result<(), String> {
+    let exists_nonempty = fs::metadata(dest).is_ok_and(|m| m.len() > 0);
     if !exists_nonempty {
-        let url = format!("{base_url}/{det_name}");
-        download_file(&url, &det)?;
+        download_file(url, dest)?;
     }
-    Ok(Some(det))
+    Ok(())
 }
 
 /// Ensure all required ONNX files for `model` exist on disk, downloading them once if absent.
+/// Returns `(det_path, rec_path, optional_dict_path)`.
 pub fn ensure_model_files(
     model: OcrModel,
     model_dir: Option<&Path>,
-) -> Result<Option<(PathBuf, Option<PathBuf>, Option<PathBuf>)>, String> {
-    if model == OcrModel::Hybrid {
-        let det = ensure_det_model_file(model, model_dir)?;
-        return Ok(det.map(|d| (d, None, None)));
-    }
-    let Some((base_url, det_name, rec_name, dict_name)) = model.model_files() else {
-        return Ok(None);
-    };
+) -> Result<(PathBuf, PathBuf, Option<PathBuf>), String> {
     let dir = model_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(default_model_dir);
 
+    if model == OcrModel::VieSvtr {
+        let det = dir.join(VIESVTR_DET_FILE);
+        let rec = dir.join(VIESVTR_REC_FILE);
+        ensure_cached_file(&format!("{HF_PPOCRV6_BASE}/{VIESVTR_DET_FILE}"), &det)?;
+        ensure_cached_file(&format!("{HF_VIESVTR_BASE}/{VIESVTR_REC_FILE}"), &rec)?;
+        return Ok((det, rec, None));
+    }
+
+    let (base_url, det_name, rec_name, dict_name) = model
+        .ppocrv6_files()
+        .ok_or_else(|| "missing ONNX model spec".to_string())?;
     let det = dir.join(det_name);
     let rec = dir.join(rec_name);
     let dict = dir.join(dict_name);
 
     for (name, path) in [(det_name, &det), (rec_name, &rec), (dict_name, &dict)] {
-        let exists_nonempty = fs::metadata(path).is_ok_and(|m| m.len() > 0);
-        if !exists_nonempty {
-            let url = format!("{base_url}/{name}");
-            download_file(&url, path)?;
-        }
+        ensure_cached_file(&format!("{base_url}/{name}"), path)?;
     }
 
-    Ok(Some((det, Some(rec), Some(dict))))
-}
-
-/// Check whether system `tesseract` is executable on `PATH`.
-fn tesseract_available() -> bool {
-    Command::new("tesseract")
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    Ok((det, rec, Some(dict)))
 }
 
 /// Reusable OCR engine holding lazily initialized ONNX Runtime sessions.
@@ -455,6 +448,7 @@ pub struct OcrEngine {
     cfg: OcrConfig,
     oar: Mutex<Option<OAROCR>>,
     det: Mutex<Option<TextDetectionPredictor>>,
+    viesvtr: Mutex<Option<Session>>,
 }
 
 impl OcrEngine {
@@ -463,6 +457,7 @@ impl OcrEngine {
             cfg,
             oar: Mutex::new(None),
             det: Mutex::new(None),
+            viesvtr: Mutex::new(None),
         }
     }
 
@@ -478,42 +473,66 @@ impl OcrEngine {
             return Ok(Vec::new());
         }
         match self.cfg.model {
-            OcrModel::Hybrid => {
-                if tesseract_available() {
-                    self.run_hybrid(bgra, frame_w, frame_h, crop)
-                } else {
-                    self.run_ppocrv6(OcrModel::PpOcrV6Small, bgra, frame_w, frame_h, crop)
-                }
-            }
-            OcrModel::Tesseract => run_tesseract(bgra, frame_w, frame_h, crop, &self.cfg),
+            OcrModel::VieSvtr => self.run_viesvtr(bgra, frame_w, frame_h, crop),
             model @ (OcrModel::PpOcrV6Tiny | OcrModel::PpOcrV6Small | OcrModel::PpOcrV6Medium) => {
                 self.run_ppocrv6(model, bgra, frame_w, frame_h, crop)
             }
         }
     }
 
-    fn run_hybrid(
+    /// Load an image file from disk (PNG/JPEG) and run OCR on the full image.
+    pub fn run_image_file(&self, path: &Path) -> Result<(usize, usize, Vec<WordBox>), String> {
+        let rgb = image::open(path)
+            .map_err(|e| format!("failed to open {}: {e}", path.display()))?
+            .to_rgb8();
+        let w = rgb.width() as usize;
+        let h = rgb.height() as usize;
+        let mut bgra = Vec::with_capacity(w * h * 4);
+        for px in rgb.pixels() {
+            bgra.push(px[2]);
+            bgra.push(px[1]);
+            bgra.push(px[0]);
+            bgra.push(255);
+        }
+        let words = self.run(&bgra, w, h, Rect::new(0, 0, w as i32, h as i32))?;
+        Ok((w, h, words))
+    }
+
+    fn run_viesvtr(
         &self,
         bgra: &[u8],
         frame_w: usize,
         frame_h: usize,
         crop: Rect,
     ) -> Result<Vec<WordBox>, String> {
+        let custom_paths = if let Some(dir) = self.cfg.model_dir.as_deref() {
+            let (det_path, rec_path, _) = ensure_model_files(OcrModel::VieSvtr, Some(dir))?;
+            Some((det_path, rec_path))
+        } else {
+            None
+        };
+
         let det_boxes = {
             let mut guard = self
                 .det
                 .lock()
                 .map_err(|_| "OCR detector mutex poisoned".to_string())?;
             if guard.is_none() {
-                let det_path =
-                    ensure_det_model_file(OcrModel::Hybrid, self.cfg.model_dir.as_deref())?
-                        .ok_or_else(|| "missing detector model spec".to_string())?;
+                let det_source = match &custom_paths {
+                    Some((det_path, _)) => ModelSource::Path(det_path.clone()),
+                    None => ModelSource::Memory(Arc::from(bundled::BUNDLED_VIESVTR_DET)),
+                };
+                let det_cfg = TextDetectionConfig {
+                    score_threshold: 0.2,
+                    box_threshold: 0.45,
+                    unclip_ratio: 1.5,
+                    max_candidates: 3000,
+                    limit_side_len: Some(1280),
+                    ..TextDetectionConfig::default()
+                };
                 let predictor = TextDetectionPredictor::builder()
-                    .score_threshold(0.2)
-                    .box_threshold(0.45)
-                    .unclip_ratio(1.5)
-                    .max_candidates(3000)
-                    .build(det_path)
+                    .with_config(det_cfg)
+                    .build(det_source)
                     .map_err(|e| format!("failed to initialize PP-OCRv6 detector: {e}"))?;
                 *guard = Some(predictor);
             }
@@ -535,9 +554,9 @@ impl OcrEngine {
                     if raw.w < 4 || raw.h < 6 {
                         continue;
                     }
-                    // Modest padding keeps Vietnamese stacked diacritics intact without bleeding
-                    // into neighboring lines.
-                    let pad_x = (raw.h / 5).clamp(3, 8);
+                    // Modest padding preserves stacked Vietnamese diacritics without bleeding
+                    // into adjacent lines.
+                    let pad_x = (raw.h / 6).clamp(2, 6);
                     let pad_y = (raw.h / 8).clamp(2, 5);
                     let padded = Rect::new(
                         raw.x - pad_x,
@@ -554,21 +573,38 @@ impl OcrEngine {
             dedup_line_rects(boxes)
         };
 
-        if det_boxes.is_empty() {
+        let target_boxes = if det_boxes.is_empty() {
             let is_subregion = crop.w < frame_w as i32 || crop.h < frame_h as i32;
-            if is_subregion && crop.w <= 640 && crop.h <= 480 {
-                return run_tesseract(bgra, frame_w, frame_h, crop, &self.cfg);
+            if is_subregion && crop.w <= 960 && crop.h <= 180 {
+                vec![crop]
+            } else {
+                return Ok(Vec::new());
             }
-            return Ok(Vec::new());
-        }
+        } else {
+            det_boxes
+        };
 
-        let lang = resolve_lang(self.cfg.lang.as_deref());
-        recognize_detected_lines_tesseract(
+        let mut sess_guard = self
+            .viesvtr
+            .lock()
+            .map_err(|_| "VieSVTR recognizer mutex poisoned".to_string())?;
+        if sess_guard.is_none() {
+            let rec_source = match &custom_paths {
+                Some((_, rec_path)) => ModelSource::Path(rec_path.clone()),
+                None => ModelSource::Memory(Arc::from(bundled::BUNDLED_VIESVTR_REC)),
+            };
+            let session = load_session(rec_source)
+                .map_err(|e| format!("failed to initialize VieSVTR v7 session: {e}"))?;
+            *sess_guard = Some(session);
+        }
+        let session = sess_guard.as_mut().unwrap();
+
+        recognize_lines_viesvtr(
+            session,
             bgra,
             frame_w,
             frame_h,
-            &det_boxes,
-            &lang,
+            &target_boxes,
             self.cfg.min_conf,
         )
     }
@@ -587,14 +623,11 @@ impl OcrEngine {
             .map_err(|_| "OCR engine mutex poisoned".to_string())?;
 
         if guard.is_none() {
-            let (det, Some(rec), Some(dict)) =
-                ensure_model_files(model, self.cfg.model_dir.as_deref())?
-                    .ok_or_else(|| "missing ONNX model spec".to_string())?
+            let (det, rec, Some(dict)) = ensure_model_files(model, self.cfg.model_dir.as_deref())?
             else {
-                return Err("missing ONNX recognition model or dictionary".to_string());
+                return Err("missing ONNX recognition dictionary".to_string());
             };
 
-            // Official PP-OCRv6 DBNet++ thresholds (matches oar-ocr's pp_ocrv6_detection_config).
             let det_cfg = TextDetectionConfig {
                 score_threshold: 0.2,
                 box_threshold: if model == OcrModel::PpOcrV6Tiny {
@@ -794,33 +827,8 @@ pub fn bgra_to_rgb_image(
 }
 
 // ---------------------------------------------------------------------------
-// Hybrid backend: PP-OCRv6 DBNet++ detection + polarity-normalized Tesseract
+// VieSVTR v7 recognition backend (PP-OCRv6 det + batched CTC ONNX recognizer)
 // ---------------------------------------------------------------------------
-
-const STRIP_MARGIN_X: usize = 20;
-const STRIP_GAP_Y: usize = 24;
-
-/// Polarity- and contrast-normalized grayscale crop of a single detected text line.
-#[derive(Debug, Clone)]
-pub struct NormalizedLine {
-    pub src_rect: Rect,
-    pub w: usize,
-    pub h: usize,
-    pub scale_x: f32,
-    pub scale_y: f32,
-    pub pixels: Vec<u8>,
-}
-
-/// Placement metadata for one [`NormalizedLine`] inside a packed vertical PGM strip.
-#[derive(Debug, Clone, Copy)]
-pub struct StripBand {
-    pub strip_y: i32,
-    pub scaled_w: i32,
-    pub scaled_h: i32,
-    pub scale_x: f32,
-    pub scale_y: f32,
-    pub src_rect: Rect,
-}
 
 fn dedup_line_rects(mut rects: Vec<Rect>) -> Vec<Rect> {
     rects.sort_by(|a, b| a.y.cmp(&b.y).then_with(|| a.x.cmp(&b.x)));
@@ -843,675 +851,336 @@ fn dedup_line_rects(mut rects: Vec<Rect>) -> Vec<Rect> {
     kept
 }
 
-/// Extract a detected text line from BGRA, invert dark-background crops so text is always dark
-/// on a bright background, stretch contrast onto white (`255`), and resize height into Tesseract's
-/// optimal LSTM band (`32..=68` px).
-pub fn normalize_line_crop(
-    bgra: &[u8],
-    frame_w: usize,
-    frame_h: usize,
-    rect: Rect,
-) -> NormalizedLine {
-    let rect = rect.clamp(frame_w as i32, frame_h as i32);
-    let cw = rect.w.max(1) as usize;
-    let ch = rect.h.max(1) as usize;
-    let cx = rect.x as usize;
-    let cy = rect.y as usize;
+/// Compute VieSVTR's target resized width for a line crop of size `(w, h)` (fixed height 64,
+/// width rounded up to a multiple of 4 and clamped to `32..=1600`).
+pub fn viesvtr_target_width(w: usize, h: usize) -> usize {
+    let scaled = ((VIESVTR_HEIGHT as f64 * w as f64) / h.max(1) as f64).ceil() as usize;
+    let aligned = scaled.div_ceil(VIESVTR_WIDTH_STRIDE) * VIESVTR_WIDTH_STRIDE;
+    aligned.clamp(VIESVTR_MIN_WIDTH, VIESVTR_MAX_WIDTH)
+}
 
-    let mut raw = Vec::with_capacity(cw * ch);
-    for row in 0..ch {
-        let base = ((cy + row) * frame_w + cx) * 4;
-        for col in 0..cw {
-            let idx = base + col * 4;
-            let b = bgra[idx] as u32;
-            let g = bgra[idx + 1] as u32;
-            let r = bgra[idx + 2] as u32;
-            raw.push(((77 * r + 150 * g + 29 * b) >> 8) as u8);
-        }
+/// Detect whether a cropped RGB text line is light text on a dark UI background (e.g., terminal
+/// or dark-theme editor). Inverting clearly dark-background crops raises VieSVTR's confidence
+/// while leaving normal light/colored documents untouched.
+pub fn is_dark_rgb_crop(crop: &RgbImage) -> bool {
+    let w = crop.width() as usize;
+    let h = crop.height() as usize;
+    if w == 0 || h == 0 {
+        return false;
     }
 
-    // Estimate background luma from perimeter pixels (median is robust against strokes touching
-    // the crop edge).
-    let mut border = Vec::with_capacity(cw * 2 + ch * 2);
-    for col in 0..cw {
-        border.push(raw[col]);
-        if ch > 1 {
-            border.push(raw[(ch - 1) * cw + col]);
+    let luma_of = |p: &Rgb<u8>| -> u8 {
+        ((77 * p[0] as u32 + 150 * p[1] as u32 + 29 * p[2] as u32) >> 8) as u8
+    };
+
+    let mut border = Vec::with_capacity(w * 2 + h * 2);
+    for x in 0..w {
+        border.push(luma_of(crop.get_pixel(x as u32, 0)));
+        if h > 1 {
+            border.push(luma_of(crop.get_pixel(x as u32, (h - 1) as u32)));
         }
     }
-    for row in 1..ch.saturating_sub(1) {
-        border.push(raw[row * cw]);
-        if cw > 1 {
-            border.push(raw[row * cw + cw - 1]);
+    for y in 1..h.saturating_sub(1) {
+        border.push(luma_of(crop.get_pixel(0, y as u32)));
+        if w > 1 {
+            border.push(luma_of(crop.get_pixel((w - 1) as u32, y as u32)));
         }
     }
     border.sort_unstable();
     let bg = border.get(border.len() / 2).copied().unwrap_or(255);
-
-    // Decide polarity by comparing ink contrast above vs below the border background.
-    // Handles dark terminals, dark-blue badges, AND white-on-medium-grey pills (e.g. timestamps).
-    let mut raw_hist = [0usize; 256];
-    for &px in &raw {
-        raw_hist[px as usize] += 1;
+    if bg >= 112 {
+        return false;
     }
-    let p_count = (raw.len() / 50).max(1);
+
+    let mut hist = [0usize; 256];
+    for p in crop.pixels() {
+        hist[luma_of(p) as usize] += 1;
+    }
+    let total = w * h;
+    let p_count = (total / 50).max(1);
+
     let mut acc = 0usize;
-    let mut raw_p2 = 0u8;
-    for (val, &cnt) in raw_hist.iter().enumerate() {
+    let mut p2 = 0u8;
+    for (v, &cnt) in hist.iter().enumerate() {
         acc += cnt;
         if acc >= p_count {
-            raw_p2 = val as u8;
+            p2 = v as u8;
             break;
         }
     }
     acc = 0;
-    let mut raw_p98 = 255u8;
-    for (val, &cnt) in raw_hist.iter().enumerate().rev() {
+    let mut p98 = 255u8;
+    for (v, &cnt) in hist.iter().enumerate().rev() {
         acc += cnt;
         if acc >= p_count {
-            raw_p98 = val as u8;
+            p98 = v as u8;
             break;
         }
     }
-    let dark_dist = bg.saturating_sub(raw_p2);
-    let light_dist = raw_p98.saturating_sub(bg);
 
-    let (bg, ink) = if light_dist > dark_dist || (light_dist == dark_dist && bg < 128) {
-        for px in &mut raw {
-            *px = 255 - *px;
+    let dark_dist = bg.saturating_sub(p2);
+    let light_dist = p98.saturating_sub(bg);
+    light_dist > dark_dist.saturating_add(24)
+}
+
+struct PreparedLine {
+    src_rect: Rect,
+    resized: RgbImage,
+    tw: usize,
+    pad_rgb: [f32; 3],
+}
+
+fn prepare_viesvtr_line(bgra: &[u8], frame_w: usize, frame_h: usize, rect: Rect) -> PreparedLine {
+    let mut crop = bgra_to_rgb_image(bgra, frame_w, frame_h, rect, 1);
+    if is_dark_rgb_crop(&crop) {
+        for p in crop.pixels_mut() {
+            *p = Rgb([255 - p[0], 255 - p[1], 255 - p[2]]);
         }
-        (255 - bg, 255 - raw_p98)
-    } else {
-        (bg, raw_p2)
-    };
+    }
 
-    // Contrast-stretch onto clean white (255) so the crop blends seamlessly into the strip canvas.
-    let hi = bg.saturating_sub(4);
-    if hi > ink.saturating_add(16) {
-        let range = (hi - ink) as u32;
-        for px in &mut raw {
-            if *px >= hi {
-                *px = 255;
-            } else if *px <= ink {
-                *px = 0;
-            } else {
-                *px = (((*px - ink) as u32 * 255) / range) as u8;
+    let cw = crop.width() as usize;
+    let ch = crop.height() as usize;
+    let tw = viesvtr_target_width(cw, ch);
+    let filter = if ch > VIESVTR_HEIGHT {
+        FilterType::CatmullRom
+    } else {
+        FilterType::Triangle
+    };
+    let resized = resize(&crop, tw as u32, VIESVTR_HEIGHT as u32, filter);
+
+    // Estimate right-edge background color so batch right-padding doesn't create an artificial
+    // high-contrast seam at `x = tw`.
+    let mut rs = [0u8; VIESVTR_HEIGHT];
+    let mut gs = [0u8; VIESVTR_HEIGHT];
+    let mut bs = [0u8; VIESVTR_HEIGHT];
+    let rx = (tw - 1) as u32;
+    for y in 0..VIESVTR_HEIGHT {
+        let p = resized.get_pixel(rx, y as u32);
+        rs[y] = p[0];
+        gs[y] = p[1];
+        bs[y] = p[2];
+    }
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let mid = VIESVTR_HEIGHT / 2;
+    let pad_rgb = [
+        (rs[mid] as f32 / 255.0 - 0.5) / 0.5,
+        (gs[mid] as f32 / 255.0 - 0.5) / 0.5,
+        (bs[mid] as f32 / 255.0 - 0.5) / 0.5,
+    ];
+
+    PreparedLine {
+        src_rect: rect,
+        resized,
+        tw,
+        pad_rgb,
+    }
+}
+
+/// Greedy-decode one VieSVTR CTC logit slice (`steps x n_cls`) into space-delimited [`WordBox`]es
+/// with exact horizontal CTC timestep spans projected back onto `src_rect`.
+pub fn decode_viesvtr_words(
+    logits: &[f32],
+    valid_steps: usize,
+    n_cls: usize,
+    src_rect: Rect,
+    min_conf_pct: f32,
+    out: &mut Vec<WordBox>,
+) {
+    if valid_steps == 0 || n_cls <= 1 || src_rect.is_empty() {
+        return;
+    }
+    let vocab = VIESVTR_VOCAB.as_slice();
+
+    struct EmittedChar {
+        ch: char,
+        start_t: usize,
+        end_t: usize,
+        prob: f32,
+    }
+
+    let mut chars: Vec<EmittedChar> = Vec::new();
+    let mut prev_id = 0usize;
+
+    for t in 0..valid_steps {
+        let row = &logits[t * n_cls..(t + 1) * n_cls];
+        let mut best_id = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for (i, &v) in row.iter().enumerate() {
+            if v > best_val {
+                best_val = v;
+                best_id = i;
             }
         }
+
+        if best_id != 0 && best_id - 1 < vocab.len() {
+            let sum_exp: f32 = row.iter().map(|&v| (v - best_val).exp()).sum();
+            let prob = 1.0 / sum_exp;
+            if best_id == prev_id {
+                if let Some(last) = chars.last_mut() {
+                    last.end_t = t;
+                    if prob > last.prob {
+                        last.prob = prob;
+                    }
+                }
+            } else {
+                chars.push(EmittedChar {
+                    ch: vocab[best_id - 1],
+                    start_t: t,
+                    end_t: t,
+                    prob,
+                });
+            }
+        }
+        prev_id = best_id;
     }
 
-    // Scale small UI lines up and oversized banner lines down into Tesseract's sweet spot.
-    let target_h = if ch < 32 {
-        (ch * 2).clamp(36, 56)
-    } else if ch > 68 {
-        56
-    } else {
-        ch
-    };
-
-    if target_h == ch {
-        return NormalizedLine {
-            src_rect: rect,
-            w: cw,
-            h: ch,
-            scale_x: 1.0,
-            scale_y: 1.0,
-            pixels: raw,
-        };
+    if chars.is_empty() {
+        return;
     }
 
-    let scale = target_h as f32 / ch as f32;
-    let dst_w = ((cw as f32 * scale).round() as usize).max(1);
-    let dst_h = target_h;
-    let mut scaled = Vec::with_capacity(dst_w * dst_h);
+    // Group non-whitespace runs into words.
+    let mut words_tmp: Vec<WordBox> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        while i < chars.len() && chars[i].ch.is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let start = i;
+        while i < chars.len() && !chars[i].ch.is_whitespace() {
+            i += 1;
+        }
+        let end = i;
 
-    let x_ratio = if dst_w > 1 {
-        (cw - 1) as f32 / (dst_w - 1) as f32
-    } else {
-        0.0
-    };
-    let y_ratio = if dst_h > 1 {
-        (ch - 1) as f32 / (dst_h - 1) as f32
-    } else {
-        0.0
-    };
+        let mut text = String::with_capacity(end - start);
+        let mut prob_sum = 0.0f32;
+        for ec in &chars[start..end] {
+            text.push(ec.ch);
+            prob_sum += ec.prob;
+        }
+        let conf_pct = (prob_sum / (end - start) as f32) * 100.0;
+        if conf_pct < min_conf_pct {
+            continue;
+        }
 
-    for dy in 0..dst_h {
-        let sy = dy as f32 * y_ratio;
-        let y0 = sy.floor() as usize;
-        let y1 = (y0 + 1).min(ch - 1);
-        let wy = sy - y0 as f32;
-        let row0 = y0 * cw;
-        let row1 = y1 * cw;
-        for dx in 0..dst_w {
-            let sx = dx as f32 * x_ratio;
-            let x0 = sx.floor() as usize;
-            let x1 = (x0 + 1).min(cw - 1);
-            let wx = sx - x0 as f32;
+        let t0 = chars[start].start_t;
+        let t1 = chars[end - 1].end_t + 1;
+        let steps_f = valid_steps as f32;
+        let x0 = src_rect.x + ((t0 as f32 / steps_f) * src_rect.w as f32).floor() as i32;
+        let x1 = src_rect.x + ((t1 as f32 / steps_f) * src_rect.w as f32).ceil() as i32;
+        let clamped_x0 = x0.clamp(src_rect.x, src_rect.x2().saturating_sub(1));
+        let clamped_x1 = x1.clamp(clamped_x0 + 1, src_rect.x2().max(clamped_x0 + 1));
+        let word_rect = Rect::new(clamped_x0, src_rect.y, clamped_x1 - clamped_x0, src_rect.h);
+        words_tmp.push(WordBox::new(word_rect, text, conf_pct));
+    }
 
-            let p00 = raw[row0 + x0] as f32;
-            let p10 = raw[row0 + x1] as f32;
-            let p01 = raw[row1 + x0] as f32;
-            let p11 = raw[row1 + x1] as f32;
-
-            let top = p00 + (p10 - p00) * wx;
-            let bot = p01 + (p11 - p01) * wx;
-            let val = (top + (bot - top) * wy).round().clamp(0.0, 255.0) as u8;
-            scaled.push(val);
+    // Filter obvious standalone UI-icon false positives (tiny near-square crops whose entire
+    // output is 1-2 low-confidence punctuation/symbol glyphs).
+    if words_tmp.len() == 1 {
+        let w = &words_tmp[0];
+        let has_alnum = w.text.chars().any(char::is_alphanumeric);
+        let is_small_icon = src_rect.w * 10 <= src_rect.h * 16 && src_rect.h <= 46;
+        if !has_alnum && w.char_count <= 2 && w.conf < 80.0 {
+            return;
+        }
+        if is_small_icon && w.char_count <= 2 && w.conf < 65.0 {
+            return;
         }
     }
 
-    NormalizedLine {
-        src_rect: rect,
-        w: dst_w,
-        h: dst_h,
-        scale_x: dst_w as f32 / cw as f32,
-        scale_y: dst_h as f32 / ch as f32,
-        pixels: scaled,
-    }
+    out.extend(words_tmp);
 }
 
-/// Pack normalized text-line crops vertically onto a white `P5` PGM canvas for batch Tesseract OCR.
-pub fn pack_strip_pgm(lines: &[NormalizedLine]) -> (Vec<u8>, Vec<StripBand>) {
-    if lines.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-    let max_w = lines.iter().map(|l| l.w).max().unwrap_or(1);
-    let canvas_w = max_w + STRIP_MARGIN_X * 2;
-    let total_h: usize = STRIP_GAP_Y + lines.iter().map(|l| l.h + STRIP_GAP_Y).sum::<usize>();
-
-    let header = format!("P5\n{canvas_w} {total_h}\n255\n");
-    let mut pgm = Vec::with_capacity(header.len() + canvas_w * total_h);
-    pgm.extend_from_slice(header.as_bytes());
-    let data_offset = pgm.len();
-    pgm.resize(data_offset + canvas_w * total_h, 255u8);
-
-    let mut bands = Vec::with_capacity(lines.len());
-    let mut cur_y = STRIP_GAP_Y;
-    for line in lines {
-        for row in 0..line.h {
-            let dst_start = data_offset + (cur_y + row) * canvas_w + STRIP_MARGIN_X;
-            let src_start = row * line.w;
-            pgm[dst_start..dst_start + line.w]
-                .copy_from_slice(&line.pixels[src_start..src_start + line.w]);
-        }
-        bands.push(StripBand {
-            strip_y: cur_y as i32,
-            scaled_w: line.w as i32,
-            scaled_h: line.h as i32,
-            scale_x: line.scale_x,
-            scale_y: line.scale_y,
-            src_rect: line.src_rect,
-        });
-        cur_y += line.h + STRIP_GAP_Y;
-    }
-
-    (pgm, bands)
-}
-
-/// Parse Tesseract TSV output from a packed vertical strip and map word boxes back to screen space.
-pub fn parse_strip_tsv(tsv: &str, bands: &[StripBand], min_conf: f32) -> Vec<WordBox> {
-    let mut words = Vec::new();
-    let half_gap = (STRIP_GAP_Y / 2) as i32;
-    let margin_x = STRIP_MARGIN_X as i32;
-
-    for (line_idx, line) in tsv.lines().enumerate() {
-        if line_idx == 0 && line.starts_with("level\t") {
-            continue;
-        }
-        let mut cols = line.splitn(12, '\t');
-        let Some(level) = cols.next().and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
-        };
-        if level != 5 {
-            continue;
-        }
-        let _ = cols.next();
-        let _ = cols.next();
-        let _ = cols.next();
-        let _ = cols.next();
-        let _ = cols.next();
-
-        let (Some(left), Some(top), Some(width), Some(height), Some(conf), Some(raw_text)) = (
-            cols.next().and_then(|s| s.parse::<i32>().ok()),
-            cols.next().and_then(|s| s.parse::<i32>().ok()),
-            cols.next().and_then(|s| s.parse::<i32>().ok()),
-            cols.next().and_then(|s| s.parse::<i32>().ok()),
-            cols.next().and_then(|s| s.parse::<f32>().ok()),
-            cols.next(),
-        ) else {
-            continue;
-        };
-
-        let text = raw_text.trim();
-        if text.is_empty() || conf < min_conf || width <= 0 || height <= 0 {
-            continue;
-        }
-
-        let cy = top + height / 2;
-        let Some(band) = bands
-            .iter()
-            .find(|b| cy >= b.strip_y - half_gap && cy < b.strip_y + b.scaled_h + half_gap)
-        else {
-            continue;
-        };
-
-        let rel_x0 = (left - margin_x).clamp(0, band.scaled_w);
-        let rel_x1 = (left + width - margin_x).clamp(rel_x0, band.scaled_w);
-        let rel_y0 = (top - band.strip_y).clamp(0, band.scaled_h);
-        let rel_y1 = (top + height - band.strip_y).clamp(rel_y0, band.scaled_h);
-
-        let sx0 = band.src_rect.x + (rel_x0 as f32 / band.scale_x).floor() as i32;
-        let sx1 = band.src_rect.x + (rel_x1 as f32 / band.scale_x).ceil() as i32;
-        let sy0 = band.src_rect.y + (rel_y0 as f32 / band.scale_y).floor() as i32;
-        let sy1 = band.src_rect.y + (rel_y1 as f32 / band.scale_y).ceil() as i32;
-
-        let rect = Rect::new(
-            sx0.clamp(band.src_rect.x, band.src_rect.x2()),
-            sy0.clamp(band.src_rect.y, band.src_rect.y2()),
-            (sx1 - sx0).max(1).min(band.src_rect.w),
-            (sy1 - sy0).max(1).min(band.src_rect.h),
-        );
-        words.push(WordBox::new(rect, text.to_string(), conf));
-    }
-
-    words
-}
-
-fn run_tesseract_strip_tsv(pgm: &[u8], lang: &str) -> Result<String, String> {
-    let mut child = Command::new("tesseract")
-        .env("OMP_THREAD_LIMIT", "1")
-        .args(["stdin", "stdout", "-l", lang, "--psm", "6", "tsv"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to launch tesseract: {e}"))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(pgm);
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("failed waiting for tesseract: {e}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "tesseract failed ({}): {}",
-            output.status,
-            stderr.trim()
-        ));
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-fn recognize_detected_lines_tesseract(
+fn recognize_lines_viesvtr(
+    session: &mut Session,
     bgra: &[u8],
     frame_w: usize,
     frame_h: usize,
     rects: &[Rect],
-    lang: &str,
-    min_conf: f32,
+    min_conf_pct: f32,
 ) -> Result<Vec<WordBox>, String> {
-    let normalized: Vec<NormalizedLine> = rects
+    let mut prepared: Vec<PreparedLine> = rects
         .iter()
-        .map(|&r| normalize_line_crop(bgra, frame_w, frame_h, r))
+        .map(|&r| prepare_viesvtr_line(bgra, frame_w, frame_h, r))
         .collect();
 
-    let max_workers = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(6);
-    let num_strips = if normalized.len() < 8 {
-        1
-    } else {
-        (normalized.len() / 6).clamp(1, max_workers)
-    };
+    // Sort by width so batches group similar-width lines with minimal right-padding waste.
+    prepared.sort_by_key(|p| p.tw);
 
-    if num_strips == 1 {
-        let (pgm, bands) = pack_strip_pgm(&normalized);
-        let tsv = run_tesseract_strip_tsv(&pgm, lang)?;
-        return Ok(parse_strip_tsv(&tsv, &bands, min_conf));
-    }
-
-    let mut buckets: Vec<Vec<NormalizedLine>> = (0..num_strips).map(|_| Vec::new()).collect();
-    for (idx, line) in normalized.into_iter().enumerate() {
-        buckets[idx % num_strips].push(line);
-    }
-
-    thread::scope(|s| {
-        let mut handles = Vec::with_capacity(buckets.len());
-        for bucket in buckets {
-            if bucket.is_empty() {
-                continue;
-            }
-            handles.push(s.spawn(move || -> Result<Vec<WordBox>, String> {
-                let (pgm, bands) = pack_strip_pgm(&bucket);
-                let tsv = run_tesseract_strip_tsv(&pgm, lang)?;
-                Ok(parse_strip_tsv(&tsv, &bands, min_conf))
-            }));
-        }
-        let mut all_words = Vec::new();
-        for h in handles {
-            let mut part = h
-                .join()
-                .map_err(|_| "hybrid OCR worker thread panicked".to_string())??;
-            all_words.append(&mut part);
-        }
-        Ok(all_words)
-    })
-}
-
-// ---------------------------------------------------------------------------
-// Tesseract fallback backend (dual-pass light + dark UI, full `vie+eng`)
-// ---------------------------------------------------------------------------
-
-/// Detect installed Tesseract languages and prefer `vie+eng` if available, else `eng`.
-pub fn resolve_lang(requested: Option<&str>) -> String {
-    if let Some(lang) = requested
-        && !lang.trim().is_empty()
-    {
-        return lang.trim().to_string();
-    }
-    let Ok(out) = Command::new("tesseract").arg("--list-langs").output() else {
-        return "eng".to_string();
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let langs: Vec<&str> = text
-        .lines()
-        .skip(1)
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && *l != "osd")
-        .collect();
-    let has_vie = langs.contains(&"vie");
-    let has_eng = langs.contains(&"eng");
-    match (has_vie, has_eng) {
-        (true, true) => "vie+eng".to_string(),
-        (true, false) => "vie".to_string(),
-        (false, true) => "eng".to_string(),
-        (false, false) => langs.first().copied().unwrap_or("eng").to_string(),
-    }
-}
-
-/// Convert a canonical BGRA (`[B, G, R, A]`) frame region to a `P5` grayscale PGM byte buffer.
-pub fn bgra_to_pgm(
-    bgra: &[u8],
-    frame_w: usize,
-    frame_h: usize,
-    crop: Rect,
-    invert: bool,
-    scale: usize,
-) -> Vec<u8> {
-    let crop = crop.clamp(frame_w as i32, frame_h as i32);
-    let cw = crop.w as usize;
-    let ch = crop.h as usize;
-    let scale = scale.clamp(1, 2);
-    let out_w = cw * scale;
-    let out_h = ch * scale;
-
-    let header = format!("P5\n{out_w} {out_h}\n255\n");
-    let mut buf = Vec::with_capacity(header.len() + out_w * out_h);
-    buf.extend_from_slice(header.as_bytes());
-
-    if cw == 0 || ch == 0 {
-        return buf;
-    }
-
-    let cx = crop.x as usize;
-    let cy = crop.y as usize;
-
-    let luma_at = |x: usize, y: usize| -> u8 {
-        let idx = (y * frame_w + x) * 4;
-        let b = bgra[idx] as u32;
-        let g = bgra[idx + 1] as u32;
-        let r = bgra[idx + 2] as u32;
-        let l = ((77 * r + 150 * g + 29 * b) >> 8) as u8;
-        if invert { 255 - l } else { l }
-    };
-
-    if scale == 1 {
-        for row in 0..ch {
-            let sy = cy + row;
-            let row_base = (sy * frame_w + cx) * 4;
-            for col in 0..cw {
-                let idx = row_base + col * 4;
-                let b = bgra[idx] as u32;
-                let g = bgra[idx + 1] as u32;
-                let r = bgra[idx + 2] as u32;
-                let l = ((77 * r + 150 * g + 29 * b) >> 8) as u8;
-                buf.push(if invert { 255 - l } else { l });
-            }
-        }
-    } else {
-        for row in 0..ch {
-            let y0 = cy + row;
-            let y1 = (y0 + 1).min(cy + ch - 1);
-            for col in 0..cw {
-                let x0 = cx + col;
-                let x1 = (x0 + 1).min(cx + cw - 1);
-                let p00 = luma_at(x0, y0) as u16;
-                let p10 = luma_at(x1, y0) as u16;
-                buf.push(p00 as u8);
-                buf.push(((p00 + p10) >> 1) as u8);
-            }
-            for col in 0..cw {
-                let x0 = cx + col;
-                let x1 = (x0 + 1).min(cx + cw - 1);
-                let p00 = luma_at(x0, y0) as u16;
-                let p10 = luma_at(x1, y0) as u16;
-                let p01 = luma_at(x0, y1) as u16;
-                let p11 = luma_at(x1, y1) as u16;
-                buf.push(((p00 + p01) >> 1) as u8);
-                buf.push(((p00 + p10 + p01 + p11) >> 2) as u8);
-            }
-        }
-    }
-
-    buf
-}
-
-/// Parse Tesseract `tsv` output into screen-space [`WordBox`] entries.
-pub fn parse_tesseract_tsv(
-    tsv: &str,
-    offset_x: i32,
-    offset_y: i32,
-    scale: usize,
-    min_conf: f32,
-) -> Vec<WordBox> {
-    let scale = scale.max(1) as i32;
     let mut words = Vec::new();
-
-    for (line_idx, line) in tsv.lines().enumerate() {
-        if line_idx == 0 && line.starts_with("level\t") {
-            continue;
-        }
-        let mut cols = line.splitn(12, '\t');
-        let Some(level) = cols.next().and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
-        };
-        if level != 5 {
-            continue;
-        }
-        let _ = cols.next();
-        let _ = cols.next();
-        let _ = cols.next();
-        let _ = cols.next();
-        let _ = cols.next();
-
-        let (Some(left), Some(top), Some(width), Some(height), Some(conf), Some(raw_text)) = (
-            cols.next().and_then(|s| s.parse::<i32>().ok()),
-            cols.next().and_then(|s| s.parse::<i32>().ok()),
-            cols.next().and_then(|s| s.parse::<i32>().ok()),
-            cols.next().and_then(|s| s.parse::<i32>().ok()),
-            cols.next().and_then(|s| s.parse::<f32>().ok()),
-            cols.next(),
-        ) else {
-            continue;
-        };
-
-        let text = raw_text.trim();
-        if text.is_empty() || conf < min_conf || width <= 0 || height <= 0 {
-            continue;
-        }
-        let sw = (width / scale).max(1);
-        let sh = (height / scale).max(1);
-        if sh > 220 && text.chars().count() <= 2 {
-            continue;
+    let mut idx = 0usize;
+    while idx < prepared.len() {
+        let min_tw = prepared[idx].tw;
+        let max_allowed_tw = (min_tw * 3 / 2 + 64).min(VIESVTR_MAX_WIDTH);
+        let mut end = idx + 1;
+        while end < prepared.len()
+            && end - idx < VIESVTR_MAX_BATCH
+            && prepared[end].tw <= max_allowed_tw
+        {
+            end += 1;
         }
 
-        let rect = Rect::new(offset_x + left / scale, offset_y + top / scale, sw, sh);
-        words.push(WordBox::new(rect, text.to_string(), conf));
-    }
+        let batch = &prepared[idx..end];
+        let bsz = batch.len();
+        let batch_w = batch.last().unwrap().tw;
+        let plane = VIESVTR_HEIGHT * batch_w;
+        let mut data = vec![0.0f32; bsz * 3 * plane];
 
-    words
-}
-
-/// Merge words from normal (light-UI) and inverted (dark-UI) passes, keeping the highest
-/// confidence detection whenever boxes substantially overlap.
-pub fn merge_dual_pass(mut light: Vec<WordBox>, mut dark: Vec<WordBox>) -> Vec<WordBox> {
-    light.append(&mut dark);
-    light.sort_by(|a, b| {
-        b.conf
-            .total_cmp(&a.conf)
-            .then_with(|| b.char_count.cmp(&a.char_count))
-            .then_with(|| b.rect.area().cmp(&a.rect.area()))
-    });
-
-    let mut kept: Vec<WordBox> = Vec::with_capacity(light.len());
-    for candidate in light {
-        let mut duplicate = false;
-        let cand_area = candidate.rect.area();
-        for existing in &kept {
-            if !candidate.rect.intersects(existing.rect) {
-                continue;
-            }
-            let inter = candidate.rect.intersection_area(existing.rect);
-            let min_area = cand_area.min(existing.rect.area()).max(1);
-            let containment = inter as f32 / min_area as f32;
-            let iou = candidate.rect.iou(existing.rect);
-            if iou > 0.35 || containment > 0.65 {
-                duplicate = true;
-                break;
+        for (bi, item) in batch.iter().enumerate() {
+            let base = bi * 3 * plane;
+            for y in 0..VIESVTR_HEIGHT {
+                let row_off = y * batch_w;
+                for x in 0..item.tw {
+                    let p = item.resized.get_pixel(x as u32, y as u32);
+                    let pos = row_off + x;
+                    data[base + pos] = (p[0] as f32 / 255.0 - 0.5) / 0.5;
+                    data[base + plane + pos] = (p[1] as f32 / 255.0 - 0.5) / 0.5;
+                    data[base + 2 * plane + pos] = (p[2] as f32 / 255.0 - 0.5) / 0.5;
+                }
+                for x in item.tw..batch_w {
+                    let pos = row_off + x;
+                    data[base + pos] = item.pad_rgb[0];
+                    data[base + plane + pos] = item.pad_rgb[1];
+                    data[base + 2 * plane + pos] = item.pad_rgb[2];
+                }
             }
         }
-        if !duplicate {
-            kept.push(candidate);
+
+        let tensor = Tensor::from_array(([bsz, 3, VIESVTR_HEIGHT, batch_w], data))
+            .map_err(|e| format!("VieSVTR input tensor failed: {e}"))?;
+        let outputs = session
+            .run(ort::inputs![tensor])
+            .map_err(|e| format!("VieSVTR inference failed: {e}"))?;
+        let (shape, logits) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| format!("VieSVTR output extract failed: {e}"))?;
+
+        if shape.len() != 3 || shape[0] as usize != bsz {
+            return Err(format!("unexpected VieSVTR output shape: {shape:?}"));
         }
-    }
-    kept
-}
+        let total_steps = shape[1] as usize;
+        let n_cls = shape[2] as usize;
+        let item_stride = total_steps * n_cls;
 
-fn run_single_tesseract_pass(
-    pgm: &[u8],
-    lang: &str,
-    psm: u32,
-    offset_x: i32,
-    offset_y: i32,
-    scale: usize,
-    min_conf: f32,
-) -> Result<Vec<WordBox>, String> {
-    let mut child = Command::new("tesseract")
-        .args([
-            "stdin",
-            "stdout",
-            "-l",
-            lang,
-            "--psm",
-            &psm.to_string(),
-            "tsv",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to launch tesseract: {e}"))?;
+        for (bi, item) in batch.iter().enumerate() {
+            let valid_steps = (item.tw / VIESVTR_WIDTH_STRIDE).min(total_steps);
+            let slice = &logits[bi * item_stride..(bi + 1) * item_stride];
+            decode_viesvtr_words(
+                slice,
+                valid_steps,
+                n_cls,
+                item.src_rect,
+                min_conf_pct,
+                &mut words,
+            );
+        }
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(pgm);
+        idx = end;
     }
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("failed waiting for tesseract: {e}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "tesseract failed ({}): {}",
-            output.status,
-            stderr.trim()
-        ));
-    }
-
-    let tsv = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_tesseract_tsv(
-        &tsv, offset_x, offset_y, scale, min_conf,
-    ))
-}
-
-fn run_tesseract(
-    bgra: &[u8],
-    frame_w: usize,
-    frame_h: usize,
-    crop: Rect,
-    cfg: &OcrConfig,
-) -> Result<Vec<WordBox>, String> {
-    let lang = resolve_lang(cfg.lang.as_deref());
-    let scale = if (crop.w as i64) * (crop.h as i64) <= 700 * 500 {
-        2
-    } else {
-        1
-    };
-
-    if !cfg.dual_pass {
-        let pgm = bgra_to_pgm(bgra, frame_w, frame_h, crop, false, scale);
-        return run_single_tesseract_pass(
-            &pgm,
-            &lang,
-            cfg.psm,
-            crop.x,
-            crop.y,
-            scale,
-            cfg.min_conf,
-        );
-    }
-
-    let pgm_light = bgra_to_pgm(bgra, frame_w, frame_h, crop, false, scale);
-    let pgm_dark = bgra_to_pgm(bgra, frame_w, frame_h, crop, true, scale);
-
-    thread::scope(|s| {
-        let t_light = s.spawn(|| {
-            run_single_tesseract_pass(
-                &pgm_light,
-                &lang,
-                cfg.psm,
-                crop.x,
-                crop.y,
-                scale,
-                cfg.min_conf,
-            )
-        });
-        let t_dark = s.spawn(|| {
-            run_single_tesseract_pass(
-                &pgm_dark,
-                &lang,
-                cfg.psm,
-                crop.x,
-                crop.y,
-                scale,
-                cfg.min_conf,
-            )
-        });
-
-        let light = t_light
-            .join()
-            .map_err(|_| "light OCR thread panicked".to_string())??;
-        let dark = t_dark
-            .join()
-            .map_err(|_| "dark OCR thread panicked".to_string())??;
-        Ok(merge_dual_pass(light, dark))
-    })
+    Ok(words)
 }

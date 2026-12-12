@@ -1,8 +1,9 @@
 //! `ocr-select`: blazing-fast X11 fullscreen Live-Text OCR overlay.
 //!
-//! Freezes the screen in place via an `override_redirect` X11 overlay, runs dual-pass
-//! (light + dark UI) Tesseract OCR in the background, and lets you click-drag directly
-//! over text on screen (or box-select) to copy to clipboard.
+//! Freezes the screen in place via an `override_redirect` X11 overlay, runs pure-ONNX OCR
+//! (`PP-OCRv6` DBNet++ detection + `VieSVTR v7` Vietnamese/English recognition by default)
+//! in the background, and lets you click-drag directly over text on screen (or box-select)
+//! to copy to clipboard.
 
 mod layout;
 mod ocr;
@@ -12,8 +13,10 @@ mod x11_app;
 use std::env;
 use std::path::PathBuf;
 use std::process;
+use std::time::Instant;
 
-use crate::ocr::{OcrModel, ensure_model_files};
+use crate::layout::{OcrDocument, Selection};
+use crate::ocr::{OcrEngine, OcrModel, bundled_viesvtr_sizes, ensure_model_files};
 use crate::x11_app::{AppOptions, run_headless_bench, run_overlay};
 
 const HELP: &str = "\
@@ -23,16 +26,14 @@ USAGE:
     ocr-select [OPTIONS]
 
 OPTIONS:
-    -m, --model <MODEL>   OCR model: hybrid (PP-OCRv6 det + Tesseract vie+eng, default),
-                          tiny (~6.2MB), small (~30MB), medium (~138MB), or tesseract
-        --model-dir <DIR> Custom directory for cached ONNX models
-        --download-models Download the selected ONNX model files and exit
-        --bench           Capture screen headlessly, benchmark OCR, and print stats
+    -m, --model <MODEL>   OCR model: viesvtr (PP-OCRv6 det + VieSVTR v7 vi+en, bundled, default),
+                          tiny (~6.2MB), small (~30MB), or medium (~138MB)
+        --model-dir <DIR> Custom directory for cached/override ONNX models
+        --download-models Pre-download optional ONNX model files and exit
+        --image <PATH>    Run OCR headlessly on an image file (PNG/JPEG) and print text
+        --bench           Benchmark OCR timing and print stats (with X11 or --image)
     -fn, --font <SPEC>    Fontconfig font spec (default: from dwm's src/config.rs)
         --min-conf <N>    Minimum word confidence 0..100 (default: 40)
-    -l, --lang <LANG>     Tesseract language(s) for hybrid/tesseract (default: auto vie+eng)
-        --psm <N>         Tesseract page segmentation mode (default: 11)
-        --no-invert       Tesseract only: disable dark-mode inverted pass
         --stdout          Also print copied text to stdout
         --notify          Show desktop notification via notify-send on copy
         --no-primary      Copy to CLIPBOARD only (skip PRIMARY selection)
@@ -53,6 +54,11 @@ enum CliCommand {
     Help,
     DownloadModels(AppOptions),
     Bench(AppOptions),
+    Image {
+        path: PathBuf,
+        opts: AppOptions,
+        bench: bool,
+    },
     Run(AppOptions),
 }
 
@@ -60,6 +66,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
     let mut opts = AppOptions::default();
     let mut download_only = false;
     let mut bench_only = false;
+    let mut image_path: Option<PathBuf> = None;
     let mut it = args.into_iter().skip(1);
 
     while let Some(arg) = it.next() {
@@ -67,7 +74,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
             "-h" | "--help" => return Ok(CliCommand::Help),
             "-m" | "--model" => {
                 let val = it.next().ok_or_else(|| {
-                    format!("{arg} requires a model (hybrid, tiny, small, medium, tesseract)")
+                    format!("{arg} requires a model (viesvtr, tiny, small, medium)")
                 })?;
                 opts.ocr.model = OcrModel::parse(&val)?;
             }
@@ -77,27 +84,19 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
                     .ok_or_else(|| "--model-dir requires a directory path".to_string())?;
                 opts.ocr.model_dir = Some(PathBuf::from(val));
             }
-            "--download-models" => download_only = true,
-            "--bench" => bench_only = true,
-            "-l" | "--lang" => {
+            "--image" => {
                 let val = it
                     .next()
-                    .ok_or_else(|| format!("{arg} requires a language value"))?;
-                opts.ocr.lang = Some(val);
+                    .ok_or_else(|| "--image requires a file path".to_string())?;
+                image_path = Some(PathBuf::from(val));
             }
+            "--download-models" => download_only = true,
+            "--bench" => bench_only = true,
             "-fn" | "--font" => {
                 let val = it
                     .next()
                     .ok_or_else(|| format!("{arg} requires a font spec"))?;
                 opts.font = val;
-            }
-            "--psm" => {
-                let val = it
-                    .next()
-                    .ok_or_else(|| "--psm requires an integer value".to_string())?;
-                opts.ocr.psm = val
-                    .parse::<u32>()
-                    .map_err(|_| format!("invalid --psm value: '{val}'"))?;
             }
             "--min-conf" => {
                 let val = it
@@ -107,7 +106,6 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
                     .parse::<f32>()
                     .map_err(|_| format!("invalid --min-conf value: '{val}'"))?;
             }
-            "--no-invert" => opts.ocr.dual_pass = false,
             "--stdout" => opts.print_stdout = true,
             "--notify" => opts.notify = true,
             "--no-primary" => opts.copy_primary = false,
@@ -116,6 +114,12 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
     }
     if download_only {
         Ok(CliCommand::DownloadModels(opts))
+    } else if let Some(path) = image_path {
+        Ok(CliCommand::Image {
+            path,
+            opts,
+            bench: bench_only,
+        })
     } else if bench_only {
         Ok(CliCommand::Bench(opts))
     } else {
@@ -127,24 +131,55 @@ fn main() {
     match parse_args(env::args()) {
         Ok(CliCommand::Help) => print!("{HELP}"),
         Ok(CliCommand::DownloadModels(opts)) => {
-            match ensure_model_files(opts.ocr.model, opts.ocr.model_dir.as_deref()) {
-                Ok(Some((det, rec, dict))) => {
-                    println!(
-                        "Ready ({}):\n  det:  {}",
-                        opts.ocr.model.label(),
-                        det.display()
-                    );
-                    if let Some(rec) = rec {
-                        println!("  rec:  {}", rec.display());
+            if opts.ocr.model == OcrModel::VieSvtr && opts.ocr.model_dir.is_none() {
+                let (det_bytes, rec_bytes) = bundled_viesvtr_sizes();
+                println!(
+                    "Ready ({} — embedded at build time):\n  det:  {:.2} MB\n  rec:  {:.2} MB",
+                    opts.ocr.model.label(),
+                    det_bytes as f64 / (1024.0 * 1024.0),
+                    rec_bytes as f64 / (1024.0 * 1024.0),
+                );
+            } else {
+                match ensure_model_files(opts.ocr.model, opts.ocr.model_dir.as_deref()) {
+                    Ok((det, rec, dict)) => {
+                        println!(
+                            "Ready ({}):\n  det:  {}\n  rec:  {}",
+                            opts.ocr.model.label(),
+                            det.display(),
+                            rec.display(),
+                        );
+                        if let Some(dict) = dict {
+                            println!("  dict: {}", dict.display());
+                        }
                     }
-                    if let Some(dict) = dict {
-                        println!("  dict: {}", dict.display());
+                    Err(e) => {
+                        eprintln!("ocr-select: {e}");
+                        process::exit(1);
                     }
                 }
-                Ok(None) => println!(
-                    "{} uses system binaries (no model download needed).",
-                    opts.ocr.model.label()
-                ),
+            }
+        }
+        Ok(CliCommand::Image { path, opts, bench }) => {
+            let label = opts.ocr.model.label();
+            let engine = OcrEngine::new(opts.ocr);
+            let t0 = Instant::now();
+            match engine.run_image_file(&path) {
+                Ok((w, h, words)) => {
+                    let elapsed = t0.elapsed().as_millis();
+                    let doc = OcrDocument::from_words(words);
+                    let text = doc.selected_text(&Selection::All);
+                    if bench {
+                        eprintln!(
+                            "{label} ({w}x{h}): ocr={elapsed}ms, words={}, lines={}, blocks={}",
+                            doc.words.len(),
+                            doc.lines.len(),
+                            doc.blocks.len()
+                        );
+                    }
+                    if !text.is_empty() {
+                        println!("{text}");
+                    }
+                }
                 Err(e) => {
                     eprintln!("ocr-select: {e}");
                     process::exit(1);
@@ -184,10 +219,11 @@ mod tests {
     use super::*;
     use crate::layout::{Granularity, OcrDocument, Selection, TextPos};
     use crate::ocr::{
-        OcrConfig, OcrEngine, OcrModel, Rect, WordBox, bgra_to_pgm, merge_dual_pass,
-        normalize_line_crop, pack_strip_pgm, parse_strip_tsv, parse_tesseract_tsv,
+        OcrConfig, OcrModel, Rect, WordBox, decode_viesvtr_words, is_dark_rgb_crop,
+        viesvtr_target_width,
     };
     use crate::render::{OverlayCanvas, RenderParams};
+    use image::{Rgb, RgbImage};
 
     #[test]
     fn cli_parses_all_flags() {
@@ -195,13 +231,8 @@ mod tests {
             "ocr-select".into(),
             "-m".into(),
             "medium".into(),
-            "-l".into(),
-            "vie+eng".into(),
-            "--psm".into(),
-            "6".into(),
             "--min-conf".into(),
             "50".into(),
-            "--no-invert".into(),
             "--stdout".into(),
             "--notify".into(),
             "--no-primary".into(),
@@ -210,74 +241,117 @@ mod tests {
             panic!("expected Run");
         };
         assert_eq!(opts.ocr.model, OcrModel::PpOcrV6Medium);
-        assert_eq!(opts.ocr.lang.as_deref(), Some("vie+eng"));
-        assert_eq!(opts.ocr.psm, 6);
         assert_eq!(opts.ocr.min_conf, 50.0);
-        assert!(!opts.ocr.dual_pass);
         assert!(opts.print_stdout);
         assert!(opts.notify);
         assert!(!opts.copy_primary);
+
+        let CliCommand::Image { path, opts, bench } = parse_args([
+            "ocr-select".into(),
+            "--image".into(),
+            "/tmp/sample.jpg".into(),
+            "--bench".into(),
+        ])
+        .unwrap() else {
+            panic!("expected Image");
+        };
+        assert_eq!(path, PathBuf::from("/tmp/sample.jpg"));
+        assert_eq!(opts.ocr.model, OcrModel::VieSvtr);
+        assert!(bench);
     }
 
     #[test]
-    fn pgm_conversion_light_dark_and_2x() {
-        // 2x2 BGRA image: top-left white, top-right black, bottom-left red, bottom-right green
-        let bgra = vec![
-            255, 255, 255, 255, 0, 0, 0, 255, // row 0
-            0, 0, 255, 255, 0, 255, 0, 255, // row 1
-        ];
-        let p1 = bgra_to_pgm(&bgra, 2, 2, Rect::new(0, 0, 2, 2), false, 1);
-        assert!(p1.starts_with(b"P5\n2 2\n255\n"));
-        let pixels = &p1[b"P5\n2 2\n255\n".len()..];
-        assert_eq!(pixels.len(), 4);
-        assert!(pixels[0] >= 250); // white
-        assert_eq!(pixels[1], 0); // black
-
-        let p1_inv = bgra_to_pgm(&bgra, 2, 2, Rect::new(0, 0, 2, 2), true, 1);
-        let inv_px = &p1_inv[b"P5\n2 2\n255\n".len()..];
-        assert!(inv_px[0] <= 5);
-        assert_eq!(inv_px[1], 255);
-
-        let p2 = bgra_to_pgm(&bgra, 2, 2, Rect::new(0, 0, 2, 2), false, 2);
-        assert!(p2.starts_with(b"P5\n4 4\n255\n"));
-        assert_eq!(p2.len(), b"P5\n4 4\n255\n".len() + 16);
+    fn bundled_viesvtr_models_are_embedded_nonempty() {
+        let (det_bytes, rec_bytes) = bundled_viesvtr_sizes();
+        assert!(det_bytes > 1_000_000, "det model too small: {det_bytes}");
+        assert!(rec_bytes > 1_000_000, "rec model too small: {rec_bytes}");
     }
 
     #[test]
-    fn tsv_parser_handles_utf8_vietnamese_scale_and_conf_filter() {
-        let tsv = "\
-level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext
-4\t1\t1\t1\t1\t0\t10\t20\t200\t30\t-1\t
-5\t1\t1\t1\t1\t1\t20\t40\t100\t30\t92.5\tXin
-5\t1\t1\t1\t1\t2\t130\t40\t120\t30\t88.0\tchào
-5\t1\t1\t1\t1\t3\t260\t40\t40\t30\t12.0\tnoise
-";
-        let words = parse_tesseract_tsv(tsv, 100, 50, 2, 35.0);
+    fn default_model_is_viesvtr_and_parses_all_variants() {
+        assert_eq!(OcrConfig::default().model, OcrModel::VieSvtr);
+        assert_eq!(OcrModel::parse("viesvtr").unwrap(), OcrModel::VieSvtr);
+        assert_eq!(OcrModel::parse("auto").unwrap(), OcrModel::VieSvtr);
+        assert_eq!(OcrModel::parse("vi").unwrap(), OcrModel::VieSvtr);
+        assert_eq!(OcrModel::parse("vie").unwrap(), OcrModel::VieSvtr);
+        assert_eq!(OcrModel::parse("hybrid").unwrap(), OcrModel::VieSvtr);
+        assert_eq!(OcrModel::parse("tiny").unwrap(), OcrModel::PpOcrV6Tiny);
+        assert_eq!(OcrModel::parse("small").unwrap(), OcrModel::PpOcrV6Small);
+        assert_eq!(OcrModel::parse("medium").unwrap(), OcrModel::PpOcrV6Medium);
+        assert!(OcrModel::parse("tesseract").is_err());
+    }
+
+    #[test]
+    fn viesvtr_target_width_aligns_and_clamps() {
+        assert_eq!(viesvtr_target_width(10, 64), 32); // clamped to min 32
+        assert_eq!(viesvtr_target_width(100, 50), 128); // 64*2 = 128, already multiple of 4
+        assert_eq!(viesvtr_target_width(101, 64), 104); // ceil to multiple of 4
+        assert_eq!(viesvtr_target_width(10_000, 32), 1600); // clamped to max 1600
+    }
+
+    #[test]
+    fn dark_rgb_crop_detector_distinguishes_dark_and_light_themes() {
+        // Dark terminal (#1e1e2e background with #cdd6f4 light text strokes) -> true.
+        let mut dark = RgbImage::from_pixel(60, 20, Rgb([30, 30, 46]));
+        for y in 6..14 {
+            for x in 10..50 {
+                dark.put_pixel(x, y, Rgb([205, 214, 244]));
+            }
+        }
+        assert!(is_dark_rgb_crop(&dark));
+
+        // Light paper (#f0e8dc background with dark ink) -> false.
+        let mut light = RgbImage::from_pixel(60, 20, Rgb([240, 232, 220]));
+        for y in 6..14 {
+            for x in 10..50 {
+                light.put_pixel(x, y, Rgb([35, 35, 35]));
+            }
+        }
+        assert!(!is_dark_rgb_crop(&light));
+    }
+
+    #[test]
+    fn viesvtr_ctc_decode_splits_vietnamese_words_and_projects_boxes() {
+        // Build synthetic [T=10, C=230] logits emitting "ĐỒNG 08" with CTC repeats + blanks.
+        let n_cls = 230usize;
+        let steps = 10usize;
+        let mut logits = vec![-10.0f32; steps * n_cls];
+        let set_step = |buf: &mut [f32], t: usize, class_id: usize, score: f32| {
+            buf[t * n_cls + class_id] = score;
+        };
+
+        // Lookup class ids (1-based) from expected chars via known positions in VIETOCR_VOCAB:
+        // 'Đ'=41, 'Ồ'=118, 'N'=96, 'G'=72, ' '=229, '0'=187, '8'=195 — verify dynamically via
+        // decode output using actual vocab positions instead of hardcoding offsets.
+        let vocab_str = concat!(
+            "aAàÀảẢãÃáÁạẠăĂằẰẳẲẵẴắẮặẶâÂầẦẩẨẫẪấẤậẬbBcCdDđĐeEèÈẻẺẽẼéÉẹẸêÊềỀểỂễỄếẾệỆ",
+            "fFgGhHiIìÌỉỈĩĨíÍịỊjJkKlLmMnNoOòÒỏỎõÕóÓọỌôÔồỒổỔỗỖốỐộỘơƠờỜởỞỡỠớỚợỢpPqQrR",
+            "sStTuUùÙủỦũŨúÚụỤưƯừỪửỬữỮứỨựỰvVwWxXyYỳỲỷỶỹỸýÝỵỴzZ0123456789",
+            "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~ "
+        );
+        let id_of = |c: char| vocab_str.chars().position(|v| v == c).unwrap() + 1;
+
+        set_step(&mut logits, 0, id_of('Đ'), 10.0);
+        set_step(&mut logits, 1, id_of('Đ'), 10.0); // repeated -> collapsed into t=0..=1
+        set_step(&mut logits, 2, id_of('Ồ'), 10.0);
+        set_step(&mut logits, 3, id_of('N'), 10.0);
+        set_step(&mut logits, 4, id_of('G'), 10.0);
+        set_step(&mut logits, 5, id_of(' '), 10.0);
+        set_step(&mut logits, 6, 0, 10.0); // blank
+        set_step(&mut logits, 7, id_of('0'), 10.0);
+        set_step(&mut logits, 8, id_of('8'), 10.0);
+        set_step(&mut logits, 9, 0, 10.0);
+
+        let src = Rect::new(100, 50, 200, 30);
+        let mut words = Vec::new();
+        decode_viesvtr_words(&logits, steps, n_cls, src, 40.0, &mut words);
+
         assert_eq!(words.len(), 2);
-        assert_eq!(words[0].text, "Xin");
-        assert_eq!(words[0].rect, Rect::new(110, 70, 50, 15));
-        assert_eq!(words[1].text, "chào");
-        assert_eq!(words[1].char_count, 4);
-        assert_eq!(words[1].slice_chars(1, 3), "hà");
-    }
-
-    #[test]
-    fn dual_pass_merge_dedups_overlaps_and_keeps_both_themes() {
-        let light = vec![
-            WordBox::new(Rect::new(10, 10, 60, 20), "Hello".into(), 95.0),
-            WordBox::new(Rect::new(100, 10, 60, 20), "garb".into(), 40.0),
-        ];
-        let dark = vec![
-            WordBox::new(Rect::new(11, 10, 58, 20), "Hel1o".into(), 60.0),
-            WordBox::new(Rect::new(100, 10, 60, 20), "World".into(), 92.0),
-            WordBox::new(Rect::new(10, 50, 80, 20), "DarkOnly".into(), 91.0),
-        ];
-        let merged = merge_dual_pass(light, dark);
-        let texts: Vec<&str> = merged.iter().map(|w| w.text.as_str()).collect();
-        assert_eq!(merged.len(), 3);
-        assert!(texts.contains(&"Hello"));
-        assert!(texts.contains(&"World"));
-        assert!(texts.contains(&"DarkOnly"));
+        assert_eq!(words[0].text, "ĐỒNG");
+        assert_eq!(words[0].rect, Rect::new(100, 50, 100, 30)); // t=0..5 -> 0..50% of 200px
+        assert_eq!(words[1].text, "08");
+        assert_eq!(words[1].rect, Rect::new(240, 50, 40, 30)); // t=7..9 -> 70%..90% of 200px
+        assert!(words[0].conf > 99.0);
     }
 
     #[test]
@@ -374,83 +448,5 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
             },
         );
         assert_eq!(dirty, Rect::new(0, 0, 420, 120));
-    }
-
-    #[test]
-    fn live_tesseract_runs_on_synthetic_image() {
-        // Verify tesseract pipeline executes end-to-end without temp files.
-        let bgra = vec![255u8; 200 * 80 * 4];
-        let engine = OcrEngine::new(OcrConfig {
-            model: OcrModel::Tesseract,
-            model_dir: None,
-            lang: Some("eng".into()),
-            psm: 11,
-            min_conf: 35.0,
-            dual_pass: false,
-        });
-        let res = engine.run(&bgra, 200, 80, Rect::new(0, 0, 200, 80));
-        assert!(res.is_ok(), "tesseract should run cleanly: {res:?}");
-    }
-
-    #[test]
-    fn default_model_is_hybrid_and_parses_all_variants() {
-        assert_eq!(OcrConfig::default().model, OcrModel::Hybrid);
-        assert_eq!(OcrModel::parse("hybrid").unwrap(), OcrModel::Hybrid);
-        assert_eq!(OcrModel::parse("auto").unwrap(), OcrModel::Hybrid);
-        assert_eq!(OcrModel::parse("vi").unwrap(), OcrModel::Hybrid);
-        assert_eq!(OcrModel::parse("tiny").unwrap(), OcrModel::PpOcrV6Tiny);
-        assert_eq!(OcrModel::parse("small").unwrap(), OcrModel::PpOcrV6Small);
-        assert_eq!(OcrModel::parse("medium").unwrap(), OcrModel::PpOcrV6Medium);
-        assert_eq!(OcrModel::parse("tesseract").unwrap(), OcrModel::Tesseract);
-    }
-
-    #[test]
-    fn normalize_line_crop_handles_light_dark_and_midgray_polarity() {
-        // 40x20 image with white text (245) on a medium-grey pill (180) -> must invert to dark ink on white bg.
-        let (w, h) = (40usize, 20usize);
-        let mut bgra = vec![180u8; w * h * 4];
-        for y in 6..14 {
-            for x in 10..30 {
-                let idx = (y * w + x) * 4;
-                bgra[idx] = 245;
-                bgra[idx + 1] = 245;
-                bgra[idx + 2] = 245;
-                bgra[idx + 3] = 255;
-            }
-        }
-        let norm = normalize_line_crop(&bgra, w, h, Rect::new(0, 0, w as i32, h as i32));
-        // Upscaled from 20px into Tesseract's target band (40px).
-        assert_eq!(norm.h, 40);
-        assert_eq!(norm.w, 80);
-        // Corner background must normalize to pure white (255), center glyph stroke to dark (<= 10).
-        assert_eq!(norm.pixels[0], 255);
-        assert!(norm.pixels[(norm.h / 2) * norm.w + (norm.w / 2)] <= 10);
-    }
-
-    #[test]
-    fn strip_packing_and_tsv_roundtrip_preserves_vietnamese_and_coords() {
-        let bgra = vec![255u8; 400 * 200 * 4];
-        let line1 = normalize_line_crop(&bgra, 400, 200, Rect::new(50, 30, 120, 20));
-        let line2 = normalize_line_crop(&bgra, 400, 200, Rect::new(50, 70, 160, 20));
-        let (pgm, bands) = pack_strip_pgm(&[line1, line2]);
-        assert!(pgm.starts_with(b"P5\n"));
-        assert_eq!(bands.len(), 2);
-
-        // Simulate Tesseract TSV hits in each band with full Vietnamese diacritics.
-        let tsv = format!(
-            "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
-             5\t1\t1\t1\t1\t1\t20\t{}\t100\t30\t93.0\tĐỒNG\n\
-             5\t1\t1\t1\t2\t1\t40\t{}\t120\t30\t91.5\tĐiện\n",
-            bands[0].strip_y + 4,
-            bands[1].strip_y + 4,
-        );
-        let words = parse_strip_tsv(&tsv, &bands, 40.0);
-        assert_eq!(words.len(), 2);
-        assert_eq!(words[0].text, "ĐỒNG");
-        assert_eq!(words[0].rect.x, 50);
-        assert_eq!(words[0].rect.y, 32);
-        assert_eq!(words[1].text, "Điện");
-        assert_eq!(words[1].rect.x, 60);
-        assert_eq!(words[1].rect.y, 72);
     }
 }
