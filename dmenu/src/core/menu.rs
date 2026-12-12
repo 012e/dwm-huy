@@ -3,6 +3,9 @@
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::core::config::{Config, DefaultWidth};
+use crate::core::fish::{
+    apply_shell_completion, looks_like_shell_command, next_word_chunk, FishCompleter,
+};
 use crate::core::frecency::{self, FrecencyDb};
 use crate::core::input::{Key, KeyEvent, Modifiers, PasteSource};
 use crate::core::item::{Direction, Item, ItemKind, Items, Partition};
@@ -36,10 +39,12 @@ pub struct MenuState {
     pub configured_lines: u32,
     pub input: String,
     pub cursor: usize,
+    pub ghost_suffix: String,
     pub items: Items,
     pub matcher: FuzzyMatcher,
     pub frecency: FrecencyDb,
     pub numbat: NumbatEvaluator,
+    pub fish: FishCompleter,
 
     // Computed layout metrics (updated by `configure_geometry` / `recompute_layout`)
     pub lrpad: i32,
@@ -66,10 +71,12 @@ impl MenuState {
             configured_lines,
             input: String::new(),
             cursor: 0,
+            ghost_suffix: String::new(),
             items: Items::new(Vec::new()),
             matcher: FuzzyMatcher::new(),
             frecency,
             numbat: NumbatEvaluator::new(),
+            fish: FishCompleter::new(),
             lrpad: font_height as i32,
             bh: 0,
             input_h: 0,
@@ -83,12 +90,38 @@ impl MenuState {
     }
 
     pub fn set_wake_callback(&mut self, cb: WakeCallback) {
-        self.numbat.set_wake_callback(cb);
+        self.numbat.set_wake_callback(cb.clone());
+        self.fish.set_wake_callback(cb);
+    }
+
+    /// Poll all asynchronous providers (Numbat exchange rates, Fish completions).
+    /// Returns `true` if any background state updated and the UI should redraw.
+    pub fn poll_async_ready(&mut self) -> bool {
+        let numbat_ready = self.numbat.poll_rates_ready();
+        let fish_ready = self.fish.poll_ready();
+        numbat_ready || fish_ready
+    }
+
+    /// Returns `true` while any asynchronous provider has in-flight work.
+    #[allow(dead_code)]
+    pub fn has_async_pending(&self) -> bool {
+        self.numbat.is_loading() || self.fish.is_loading()
+    }
+
+    #[inline]
+    pub fn is_fish_active(&self) -> bool {
+        self.config.run_mode && self.config.fish_enabled
     }
 
     pub fn set_items(&mut self, items: Vec<Item>) {
         self.inputw = items.iter().map(|i| i.width).max().unwrap_or(0);
-        let min_lines = if self.config.numbat_enabled { 1 } else { 0 };
+        let min_lines = if self.is_fish_active() {
+            self.configured_lines as usize
+        } else if self.config.numbat_enabled {
+            1
+        } else {
+            0
+        };
         self.config.lines = self
             .configured_lines
             .min((items.len().max(min_lines)) as u32);
@@ -100,6 +133,8 @@ impl MenuState {
     pub fn reset_session(&mut self, fresh_items: Option<Vec<Item>>) {
         self.input.clear();
         self.cursor = 0;
+        self.ghost_suffix.clear();
+        self.fish.reset_session();
         if let Some(items) = fresh_items {
             self.set_items(items);
         } else {
@@ -180,17 +215,33 @@ impl MenuState {
         let _ = self.frecency.record_and_save(text, frecency::now_secs());
     }
 
-    /// Re-run matching, Numbat fallback, horizontal/vertical partitioning, and scroll clamping.
-    /// Returns `true` if there is at least one match to draw.
+    /// Re-run matching, Numbat fallback, Fish shell fallback, horizontal/vertical partitioning,
+    /// and scroll clamping. Returns `true` if there is at least one match to draw.
     pub fn update_matches<M: TextMeasurer>(&mut self, measurer: &mut M) -> bool {
         let now = frecency::now_secs();
-        let mut items_to_draw = self.matcher.rank_items(
-            &self.items.data,
-            &self.input,
-            self.config.case_sensitive,
-            &self.frecency,
-            now,
-        );
+        let fish_active = self.is_fish_active();
+
+        self.ghost_suffix = if fish_active && !self.input.is_empty() {
+            self.fish
+                .history
+                .suggest(&self.input, self.config.case_sensitive, &self.frecency)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        let shell_mode = fish_active && looks_like_shell_command(&self.input);
+        let mut items_to_draw = if shell_mode {
+            Vec::new()
+        } else {
+            self.matcher.rank_items(
+                &self.items.data,
+                &self.input,
+                self.config.case_sensitive,
+                &self.frecency,
+                now,
+            )
+        };
 
         if items_to_draw.is_empty() && self.config.numbat_enabled {
             match self.numbat.eval(&self.input) {
@@ -205,6 +256,24 @@ impl MenuState {
                     items_to_draw.push(Item::numbat_loading(width));
                 }
                 EvalOutcome::None => {}
+            }
+        }
+
+        if items_to_draw.is_empty() && fish_active && !self.input.trim().is_empty() {
+            let completions = self.fish.complete(&self.input);
+            let measure_widths = !self.is_vertical();
+            items_to_draw.reserve(completions.len());
+            for entry in completions {
+                let width = if measure_widths {
+                    measurer.measure_text(&entry.token) + self.lrpad
+                } else {
+                    0
+                };
+                items_to_draw.push(Item::fish_completion(
+                    entry.token,
+                    entry.description,
+                    width,
+                ));
             }
         }
 
@@ -490,8 +559,15 @@ impl MenuState {
                     self.move_word_left();
                     return MenuAction::Redraw;
                 }
-                (Key::Right, true, _) | (Key::Char('f'), false, true) => {
-                    self.move_word_right();
+                (Key::Right, true, _)
+                | (Key::Right, false, true)
+                | (Key::Char('f'), false, true) => {
+                    let gcount = self.input.graphemes(true).count();
+                    if self.cursor == gcount && !self.ghost_suffix.is_empty() {
+                        self.accept_ghost_word();
+                    } else {
+                        self.move_word_right();
+                    }
                     return MenuAction::Redraw;
                 }
                 (Key::Return, true, _) => {
@@ -526,6 +602,11 @@ impl MenuState {
                                 exit,
                             },
                             ItemKind::NumbatLoading => MenuAction::None,
+                            // Fish-style: Tab inserts completion, Enter runs current input as-is.
+                            ItemKind::FishCompletion { .. } => MenuAction::SubmitText {
+                                text: self.input.clone(),
+                                exit,
+                            },
                         };
                     }
                 }
@@ -540,10 +621,16 @@ impl MenuState {
                         ItemKind::Normal | ItemKind::AppLaunch { .. } => selected.text,
                         ItemKind::Numbat(value) => value,
                         ItemKind::NumbatLoading => return MenuAction::None,
+                        ItemKind::FishCompletion { token, .. } => {
+                            apply_shell_completion(&self.input, &token)
+                        }
                     };
                     self.input = next_input;
                     self.cursor = self.input.graphemes(true).count();
                     self.items.curr = 0;
+                    MenuAction::Redraw
+                } else if !self.ghost_suffix.is_empty() {
+                    self.accept_ghost_full();
                     MenuAction::Redraw
                 } else {
                     MenuAction::None
@@ -604,7 +691,10 @@ impl MenuState {
             }
             Key::Right => {
                 let gcount = self.input.graphemes(true).count();
-                if !self.is_vertical() && self.cursor == gcount {
+                if self.cursor == gcount && !self.ghost_suffix.is_empty() {
+                    self.accept_ghost_full();
+                    MenuAction::Redraw
+                } else if !self.is_vertical() && self.cursor == gcount {
                     if self.items.curr + 1 < self.items.total_matches() {
                         self.items.curr += 1;
                         MenuAction::Redraw
@@ -747,6 +837,31 @@ impl MenuState {
         self.cursor = idx;
     }
 
+    fn accept_ghost_full(&mut self) {
+        if self.ghost_suffix.is_empty() {
+            return;
+        }
+        self.input.push_str(&self.ghost_suffix);
+        self.ghost_suffix.clear();
+        self.cursor = self.input.graphemes(true).count();
+        self.items.curr = 0;
+    }
+
+    fn accept_ghost_word(&mut self) {
+        if self.ghost_suffix.is_empty() {
+            return;
+        }
+        let chunk = next_word_chunk(&self.ghost_suffix);
+        let len = chunk.len();
+        if len == 0 {
+            return;
+        }
+        self.input.push_str(chunk);
+        self.ghost_suffix.drain(..len);
+        self.cursor = self.input.graphemes(true).count();
+        self.items.curr = 0;
+    }
+
     fn move_word_right(&mut self) {
         let graphemes: Vec<&str> = self.input.graphemes(true).collect();
         let mut idx = self.cursor.min(graphemes.len());
@@ -880,5 +995,183 @@ mod tests {
                 exit: true,
             }
         );
+    }
+
+    #[test]
+    fn fish_ghost_text_on_first_word_accepts_word_and_full() {
+        use crate::core::fish::{FishCompleter, FishHistory};
+
+        let mut m = FixedMeasurer;
+        let cfg = Config {
+            history_enabled: false,
+            run_mode: true,
+            fish_enabled: true,
+            ..Default::default()
+        };
+        let mut state = MenuState::new(cfg, m.font_height());
+        state.fish = FishCompleter::with_test_provider(
+            FishHistory::from_entries(vec![("firefox --private-window".to_owned(), 1_000)]),
+            |_| Vec::new(),
+        );
+        state.set_items(vec![
+            Item::normal("firefox".to_owned(), 70),
+            Item::normal("alacritty".to_owned(), 90),
+        ]);
+        state.configure_geometry(MonitorRect::new(0, 0, 1920, 1080), m.font_height(), false);
+
+        for ch in "fire".chars() {
+            state.handle_key(KeyEvent::new(Key::Char(ch), Modifiers::default()));
+        }
+        assert!(state.update_matches(&mut m));
+        // Still matches PATH executable AND shows Fish history ghost text
+        assert_eq!(state.items.selected().unwrap().text, "firefox");
+        assert_eq!(state.ghost_suffix, "fox --private-window");
+
+        // Alt+Right accepts one word ("fox")
+        let alt = Modifiers {
+            ctrl: false,
+            alt: true,
+            shift: false,
+        };
+        assert_eq!(
+            state.handle_key(KeyEvent::new(Key::Right, alt)),
+            MenuAction::Redraw
+        );
+        assert_eq!(state.input, "firefox");
+        assert_eq!(state.ghost_suffix, " --private-window");
+
+        // Right at end of line accepts remaining full suggestion
+        assert_eq!(
+            state.handle_key(KeyEvent::new(Key::Right, Modifiers::default())),
+            MenuAction::Redraw
+        );
+        assert_eq!(state.input, "firefox --private-window");
+        assert!(state.ghost_suffix.is_empty());
+    }
+
+    #[test]
+    fn fish_fallback_tab_completes_token_and_enter_runs_input_as_is() {
+        use crate::core::fish::{FishCompleter, FishCompletionEntry, FishHistory};
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let mut m = FixedMeasurer;
+        let cfg = Config {
+            history_enabled: false,
+            run_mode: true,
+            fish_enabled: true,
+            ..Default::default()
+        };
+        let mut state = MenuState::new(cfg, m.font_height());
+        let (wake_tx, wake_rx) = mpsc::channel();
+        state.fish = FishCompleter::with_test_provider(FishHistory::default(), |q| {
+            if q == "git che" {
+                vec![
+                    FishCompletionEntry {
+                        token: "checkout".to_owned(),
+                        description: Some("Switch branches".to_owned()),
+                    },
+                    FishCompletionEntry {
+                        token: "cherry-pick".to_owned(),
+                        description: Some("Reapply commits".to_owned()),
+                    },
+                ]
+            } else {
+                Vec::new()
+            }
+        });
+        state.set_wake_callback(Arc::new(move || {
+            let _ = wake_tx.send(());
+        }));
+        state.set_items(vec![
+            Item::normal("git".to_owned(), 30),
+            Item::normal("git-credential".to_owned(), 140),
+        ]);
+        state.configure_geometry(MonitorRect::new(0, 0, 1920, 1080), m.font_height(), false);
+
+        for ch in "git che".chars() {
+            state.handle_key(KeyEvent::new(Key::Char(ch), Modifiers::default()));
+        }
+        // First update triggers async fish completion (not git-credential!)
+        state.update_matches(&mut m);
+        assert!(state.has_async_pending());
+        wake_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("fish worker wake");
+        assert!(state.poll_async_ready());
+        assert!(state.update_matches(&mut m));
+
+        assert_eq!(state.items.selected().unwrap().text, "checkout");
+
+        // Enter runs current input as-is (Fish-like), NOT the bare token "checkout"
+        assert_eq!(
+            state.handle_key(KeyEvent::new(Key::Return, Modifiers::default())),
+            MenuAction::SubmitText {
+                text: "git che".to_owned(),
+                exit: true,
+            }
+        );
+
+        // Down -> Tab replaces only the last token ("che" -> "cherry-pick ")
+        state.handle_key(KeyEvent::new(Key::Down, Modifiers::default()));
+        assert_eq!(
+            state.handle_key(KeyEvent::new(Key::Tab, Modifiers::default())),
+            MenuAction::Redraw
+        );
+        assert_eq!(state.input, "git cherry-pick ");
+        assert_eq!(state.cursor, state.input.len());
+    }
+
+    #[test]
+    fn numbat_still_works_in_run_mode_with_fish_enabled() {
+        use crate::core::fish::{FishCompleter, FishHistory};
+
+        let mut m = FixedMeasurer;
+        let cfg = Config {
+            history_enabled: false,
+            run_mode: true,
+            fish_enabled: true,
+            ..Default::default()
+        };
+        let mut state = MenuState::new(cfg, m.font_height());
+        state.fish = FishCompleter::with_test_provider(FishHistory::default(), |_| Vec::new());
+        state.set_items(vec![Item::normal("firefox".to_owned(), 70)]);
+        state.configure_geometry(MonitorRect::new(0, 0, 1920, 1080), m.font_height(), false);
+
+        for ch in "2 + 2".chars() {
+            state.handle_key(KeyEvent::new(Key::Char(ch), Modifiers::default()));
+        }
+        assert!(state.update_matches(&mut m));
+        assert_eq!(
+            state.handle_key(KeyEvent::new(Key::Return, Modifiers::default())),
+            MenuAction::CopyClipboard {
+                text: "4".to_owned(),
+                exit: true,
+            }
+        );
+    }
+
+    #[test]
+    fn non_run_mode_does_not_activate_fish_ghost_or_completions() {
+        use crate::core::fish::{FishCompleter, FishCompletionEntry, FishHistory};
+
+        let mut m = FixedMeasurer;
+        let mut state = make_state(&["yes", "no"]);
+        state.fish = FishCompleter::with_test_provider(
+            FishHistory::from_entries(vec![("yes --always".to_owned(), 1_000)]),
+            |_| {
+                vec![FishCompletionEntry {
+                    token: "should-not-appear".to_owned(),
+                    description: None,
+                }]
+            },
+        );
+
+        for ch in "ye".chars() {
+            state.handle_key(KeyEvent::new(Key::Char(ch), Modifiers::default()));
+        }
+        state.update_matches(&mut m);
+        assert!(state.ghost_suffix.is_empty());
+        assert!(!state.has_async_pending());
     }
 }

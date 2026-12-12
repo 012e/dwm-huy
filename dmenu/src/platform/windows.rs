@@ -749,7 +749,7 @@ unsafe extern "system" fn wnd_proc(
         WM_APP_WAKE => {
             RUNTIME.with(|slot| {
                 if let Some(rt) = slot.borrow_mut().as_mut() {
-                    if rt.state.numbat.poll_rates_ready() && rt.visible {
+                    if rt.state.poll_async_ready() && rt.visible {
                         rt.redraw();
                     }
                 }

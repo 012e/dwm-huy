@@ -952,7 +952,44 @@ impl FontEngine {
         fg: RgbColor,
         bg: RgbColor,
     ) -> (i32, Option<i32>) {
-        canvas.fill_rect(x, y, w, h, bg);
+        self.draw_text_inner(canvas, x, y, w, h, lpad, rpad, text, fg, Some(bg))
+    }
+
+    /// Draw `text` over an already-filled background (no background clear), clipping cleanly to
+    /// `[x, x + w) x [y, y + h)` with automatic `...` truncation when it overflows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_overlay(
+        &mut self,
+        canvas: &mut Canvas,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        lpad: u32,
+        rpad: u32,
+        text: &str,
+        fg: RgbColor,
+    ) -> (i32, Option<i32>) {
+        self.draw_text_inner(canvas, x, y, w, h, lpad, rpad, text, fg, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_inner(
+        &mut self,
+        canvas: &mut Canvas,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        lpad: u32,
+        rpad: u32,
+        text: &str,
+        fg: RgbColor,
+        bg: Option<RgbColor>,
+    ) -> (i32, Option<i32>) {
+        if let Some(bg) = bg {
+            canvas.fill_rect(x, y, w, h, bg);
+        }
         if text.is_empty() || w == 0 || h == 0 {
             return (x + w as i32, None);
         }

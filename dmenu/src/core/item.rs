@@ -16,6 +16,11 @@ pub enum ItemKind {
     AppLaunch {
         target: String,
     },
+    /// Fish shell completion candidate (`Tab` replaces current token; `Enter` runs input as-is).
+    FishCompletion {
+        token: String,
+        description: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +66,15 @@ impl Item {
             out: false,
             width,
             kind: ItemKind::NumbatLoading,
+        }
+    }
+
+    pub fn fish_completion(token: String, description: Option<String>, width: i32) -> Self {
+        Self {
+            text: token.clone(),
+            out: false,
+            width,
+            kind: ItemKind::FishCompletion { token, description },
         }
     }
 }

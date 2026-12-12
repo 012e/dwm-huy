@@ -207,6 +207,11 @@ pub fn validate(config: &mut Config) -> CompResult<()> {
         config.numbat_enabled = false;
     }
 
+    // fish autocomplete
+    if CLAP_FLAGS.occurrences_of("no_fish") >= 1 {
+        config.fish_enabled = false;
+    }
+
     // daemon / once / winkey
     if CLAP_FLAGS.occurrences_of("daemon") >= 1 {
         config.daemon_mode = Some(true);

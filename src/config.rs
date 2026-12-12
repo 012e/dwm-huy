@@ -411,7 +411,7 @@ impl Default for Config {
         let brightnessdown = svec(&["brightness", "down"]);
         let copyqcmd = svec(&["copyq", "toggle"]);
         let ocr = svec(&["ocr-to-clipboard"]);
-        let screenshot = svec(&["flameshot", "gui"]);
+        let screenshot = svec(&["capture-menu"]);
         let emoji = svec(&["rofimoji", "--max-recent", "3"]);
 
         let spawn = |cmd: Vec<String>| Action::Spawn {

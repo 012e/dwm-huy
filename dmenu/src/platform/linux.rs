@@ -976,12 +976,15 @@ pub fn run(config: Config) -> CompResult<()> {
     let mut ev: XEvent = unsafe { MaybeUninit::zeroed().assume_init() };
 
     loop {
-        if state.numbat.poll_rates_ready() {
+        if state.poll_async_ready() {
+            if let Some(ref pipe) = wake_pipe {
+                pipe.drain();
+            }
             render_menu(&mut state, &mut fonts, &mut canvas, false);
             x11.present(&canvas);
         }
 
-        if state.numbat.is_loading() {
+        if state.has_async_pending() {
             if let Some(ref pipe) = wake_pipe {
                 if unsafe { XPending(x11.dpy) } == 0 {
                     let mut fds = [
@@ -1003,7 +1006,7 @@ pub fn run(config: Config) -> CompResult<()> {
                     }
                     if (fds[1].revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
                         pipe.drain();
-                        if state.numbat.poll_rates_ready() {
+                        if state.poll_async_ready() {
                             render_menu(&mut state, &mut fonts, &mut canvas, false);
                             x11.present(&canvas);
                         }

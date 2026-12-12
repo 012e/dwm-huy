@@ -121,6 +121,34 @@ impl FrecencyDb {
             .unwrap_or(0)
     }
 
+    /// Find the most recently accessed entry that strictly extends `prefix`,
+    /// returning `(suffix, last_accessed, exact_case)`.
+    pub fn most_recent_prefix_match(
+        &self,
+        prefix: &str,
+        case_sensitive: bool,
+    ) -> Option<(String, u64, bool)> {
+        if !self.enabled || prefix.is_empty() {
+            return None;
+        }
+        let mut best: Option<(&str, u64, bool)> = None;
+        for (cmd, entry) in &self.entries {
+            if let Some((suffix, exact_case)) =
+                crate::core::fish::strip_prefix_matched(cmd, prefix, case_sensitive)
+            {
+                match best {
+                    None => best = Some((suffix, entry.last_accessed, exact_case)),
+                    Some((_, best_ts, best_exact)) => {
+                        if (exact_case, entry.last_accessed) > (best_exact, best_ts) {
+                            best = Some((suffix, entry.last_accessed, exact_case));
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(suffix, ts, exact)| (suffix.to_owned(), ts, exact))
+    }
+
     #[cfg(test)]
     pub fn get(&self, item: &str) -> Option<&FrecencyEntry> {
         self.entries.get(item)

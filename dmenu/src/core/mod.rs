@@ -2,6 +2,7 @@
 //! fuzzy+frecency ranking, Numbat evaluation, and the interactive menu state machine.
 
 pub mod config;
+pub mod fish;
 pub mod frecency;
 pub mod input;
 pub mod item;

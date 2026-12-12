@@ -1,6 +1,6 @@
 //! Native X11 fullscreen overlay combining:
-//! - top-center minimal 3-option picker pill (`Flameshot` | `OCR` | `QR Scan`)
-//! - drag-anywhere default Flameshot region selection (`flameshot gui --region WxH+X+Y`)
+//! - top-center minimal 3-option picker pill (`Screenshot` | `OCR` | `QR Scan`)
+//! - built-in region selection + arrow pointer annotation editor (copy PNG / save PNG)
 //! - instant full-screen QR scanning with in-place multi-QR selection overlay
 
 use std::env;
@@ -22,9 +22,13 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
+use crate::annotate::{
+    ARROW_PALETTE, Arrow, DEFAULT_ARROW_THICKNESS, MAX_ARROW_THICKNESS, MIN_ARROW_THICKNESS,
+    encode_annotated_region_png, next_screenshot_path, resolve_save_dir, write_png_file,
+};
 use crate::qr::{QrCodeMatch, Rect, scan_bgra_qr};
 use crate::render::{
-    OverlayCanvas, PickerAction, Theme, default_dwm_font, truncate_single_line,
+    EditorAction, OverlayCanvas, PickerAction, Theme, default_dwm_font, truncate_single_line,
 };
 
 const XC_CROSSHAIR: u16 = 34;
@@ -33,6 +37,7 @@ const XC_LEFT_PTR: u16 = 68;
 
 const DRAG_THRESHOLD_PX: i32 = 6;
 
+const XK_BACKSPACE: u32 = 0xff08;
 const XK_ESCAPE: u32 = 0xff1b;
 const XK_RETURN: u32 = 0xff0d;
 const XK_KP_ENTER: u32 = 0xff8d;
@@ -43,14 +48,25 @@ const XK_LEFT: u32 = 0xff51;
 const XK_UP: u32 = 0xff52;
 const XK_RIGHT: u32 = 0xff53;
 const XK_DOWN: u32 = 0xff54;
+const XK_PLUS: u32 = 0x002b;
+const XK_MINUS: u32 = 0x002d;
+const XK_EQUAL: u32 = 0x003d;
+const XK_BRACKETLEFT: u32 = 0x005b;
+const XK_BRACKETRIGHT: u32 = 0x005d;
+const XK_KP_ADD: u32 = 0xffab;
+const XK_KP_SUBTRACT: u32 = 0xffad;
 const XK_1: u32 = 0x0031;
 const XK_2: u32 = 0x0032;
 const XK_3: u32 = 0x0033;
+const XK_5: u32 = 0x0035;
 const XK_9: u32 = 0x0039;
 const XK_KP_1: u32 = 0xffb1;
 const XK_KP_2: u32 = 0xffb2;
 const XK_KP_3: u32 = 0xffb3;
+const XK_KP_5: u32 = 0xffb5;
 const XK_KP_9: u32 = 0xffb9;
+const XK_C: u32 = 0x0063;
+const XK_C_UPPER: u32 = 0x0043;
 const XK_F: u32 = 0x0066;
 const XK_F_UPPER: u32 = 0x0046;
 const XK_H: u32 = 0x0068;
@@ -65,14 +81,26 @@ const XK_O: u32 = 0x006f;
 const XK_O_UPPER: u32 = 0x004f;
 const XK_Q: u32 = 0x0071;
 const XK_Q_UPPER: u32 = 0x0051;
+const XK_R: u32 = 0x0072;
+const XK_R_UPPER: u32 = 0x0052;
+const XK_S: u32 = 0x0073;
+const XK_S_UPPER: u32 = 0x0053;
+const XK_U: u32 = 0x0075;
+const XK_U_UPPER: u32 = 0x0055;
+const XK_Y: u32 = 0x0079;
+const XK_Y_UPPER: u32 = 0x0059;
+const XK_Z: u32 = 0x007a;
+const XK_Z_UPPER: u32 = 0x005a;
 
 /// Runtime options for `capture-menu`.
 #[derive(Debug, Clone)]
 pub struct AppOptions {
     pub font: String,
     pub custom_font: bool,
-    pub flameshot_cmd: Vec<String>,
     pub ocr_cmd: Option<Vec<String>>,
+    pub save_dir: Option<PathBuf>,
+    pub output_path: Option<PathBuf>,
+    pub direct_screenshot: bool,
     pub direct_qr: bool,
     pub print_stdout: bool,
     pub notify: bool,
@@ -84,8 +112,10 @@ impl Default for AppOptions {
         Self {
             font: default_dwm_font().to_string(),
             custom_font: false,
-            flameshot_cmd: vec!["flameshot".to_string(), "gui".to_string()],
             ocr_cmd: None,
+            save_dir: None,
+            output_path: None,
+            direct_screenshot: false,
             direct_qr: false,
             print_stdout: false,
             notify: true,
@@ -94,15 +124,17 @@ impl Default for AppOptions {
     }
 }
 
-/// Format an X11 geometry string accepted by `flameshot gui --region <WxH+X+Y>`.
-pub fn format_flameshot_region(r: Rect) -> String {
-    format!("{}x{}+{}+{}", r.w, r.h, r.x, r.y)
-}
-
 enum PickerOutcome {
     Cancelled,
     Action(PickerAction),
-    FlameshotRegion(Rect),
+    ScreenshotRegion(Rect),
+}
+
+enum EditorOutcome {
+    Cancelled,
+    Reselect,
+    Copy { region: Rect, arrows: Vec<Arrow> },
+    Save { region: Rect, arrows: Vec<Arrow> },
 }
 
 struct KeyMap {
@@ -259,6 +291,28 @@ impl<'a> OverlayWindow<'a> {
         )
     }
 
+    fn drain_events(&self) -> Result<Vec<Event>, String> {
+        let first_ev = self
+            .conn
+            .wait_for_event()
+            .map_err(|e| format!("X11 event error: {e}"))?;
+        let mut events = vec![first_ev];
+        while let Some(ev) = self
+            .conn
+            .poll_for_event()
+            .map_err(|e| format!("X11 poll error: {e}"))?
+        {
+            if matches!(ev, Event::MotionNotify(_))
+                && matches!(events.last(), Some(Event::MotionNotify(_)))
+            {
+                *events.last_mut().expect("non-empty") = ev;
+            } else {
+                events.push(ev);
+            }
+        }
+        Ok(events)
+    }
+
     fn close(self) {
         let _ = self.conn.ungrab_pointer(CURRENT_TIME);
         let _ = self.conn.ungrab_keyboard(CURRENT_TIME);
@@ -273,7 +327,7 @@ impl<'a> OverlayWindow<'a> {
 }
 
 /// Entry point: capture the screen once, show the minimal floating picker (with instant
-/// drag-to-Flameshot anywhere on screen), and execute the chosen action.
+/// drag-to-screenshot + arrow pointer annotation), and execute the chosen action.
 pub fn run_app(opts: AppOptions) -> Result<(), String> {
     let (conn, screen_num) =
         x11rb::connect(None).map_err(|e| format!("failed to connect to X11 display: {e}"))?;
@@ -298,6 +352,11 @@ pub fn run_app(opts: AppOptions) -> Result<(), String> {
     );
     let mut overlay = OverlayWindow::open(&conn, screen_num, XC_CROSSHAIR)?;
 
+    // Fast path: `--screenshot` skips the picker bar and goes straight to region selection.
+    if opts.direct_screenshot {
+        return run_screenshot_flow(overlay, &mut canvas, mon, None, &opts);
+    }
+
     let outcome = run_picker_loop(&mut overlay, &mut canvas)?;
 
     match outcome {
@@ -305,21 +364,11 @@ pub fn run_app(opts: AppOptions) -> Result<(), String> {
             overlay.close();
             Ok(())
         }
-        PickerOutcome::FlameshotRegion(region) => {
-            overlay.close();
-            drop(conn);
-            // Let X11 compositors finish unmapping our overlay before Flameshot captures.
-            thread::sleep(Duration::from_millis(20));
-            let mut cmd = opts.flameshot_cmd.clone();
-            cmd.push("--region".to_string());
-            cmd.push(format_flameshot_region(region));
-            exec_command(&cmd)
+        PickerOutcome::ScreenshotRegion(region) => {
+            run_screenshot_flow(overlay, &mut canvas, mon, Some(region), &opts)
         }
-        PickerOutcome::Action(PickerAction::Flameshot) => {
-            overlay.close();
-            drop(conn);
-            thread::sleep(Duration::from_millis(20));
-            exec_command(&opts.flameshot_cmd)
+        PickerOutcome::Action(PickerAction::Screenshot) => {
+            run_screenshot_flow(overlay, &mut canvas, mon, None, &opts)
         }
         PickerOutcome::Action(PickerAction::Ocr) => {
             overlay.close();
@@ -339,6 +388,508 @@ pub fn run_app(opts: AppOptions) -> Result<(), String> {
                 &opts,
                 Some((overlay, canvas.font, canvas.sub_font, canvas.theme, canvas.picker)),
             )
+        }
+    }
+}
+
+/// Built-in screenshot flow: select region -> annotate with arrow pointers by default -> Copy/Save PNG.
+fn run_screenshot_flow(
+    mut overlay: OverlayWindow<'_>,
+    canvas: &mut OverlayCanvas,
+    mon: Rect,
+    initial_region: Option<Rect>,
+    opts: &AppOptions,
+) -> Result<(), String> {
+    let mut pending_region = initial_region;
+    loop {
+        let sel = match pending_region.take() {
+            Some(r) => r,
+            None => match run_region_select_loop(&mut overlay, canvas, mon)? {
+                Some(r) => r,
+                None => {
+                    overlay.close();
+                    return Ok(());
+                }
+            },
+        };
+
+        match run_editor_loop(&mut overlay, canvas, sel, mon)? {
+            EditorOutcome::Cancelled => {
+                overlay.close();
+                return Ok(());
+            }
+            EditorOutcome::Reselect => continue,
+            EditorOutcome::Copy { region, arrows } => {
+                let png_bytes = encode_annotated_region_png(
+                    &canvas.base_bgra,
+                    canvas.width,
+                    canvas.height,
+                    region,
+                    &arrows,
+                )?;
+                overlay.close();
+                return finish_screenshot_copy(&png_bytes, region, arrows.len(), opts);
+            }
+            EditorOutcome::Save { region, arrows } => {
+                let png_bytes = encode_annotated_region_png(
+                    &canvas.base_bgra,
+                    canvas.width,
+                    canvas.height,
+                    region,
+                    &arrows,
+                )?;
+                overlay.close();
+                return finish_screenshot_save(&png_bytes, region, arrows.len(), opts);
+            }
+        }
+    }
+}
+
+/// Standalone drag-to-select-region loop (entered from `Screenshot` pill, `--screenshot`, or `Reselect`).
+fn run_region_select_loop(
+    overlay: &mut OverlayWindow<'_>,
+    canvas: &mut OverlayCanvas,
+    mon: Rect,
+) -> Result<Option<Rect>, String> {
+    let full = Rect::new(0, 0, canvas.width as i32, canvas.height as i32);
+    overlay.set_cursor(overlay.crosshair_cursor);
+    canvas.render_region_select_hint(mon);
+    overlay.blit(canvas, full)?;
+    overlay
+        .conn
+        .flush()
+        .map_err(|e| format!("flush failed: {e}"))?;
+
+    let mut drag_origin: Option<(i32, i32)> = None;
+    let mut dragging_box = false;
+    let mut drag_rect = Rect::default();
+    let mut prev_drag_rect = Rect::default();
+    let mut prev_badge = Rect::default();
+
+    loop {
+        let events = overlay.drain_events()?;
+        let mut dirty = Rect::default();
+        let mut full_drag_transition = false;
+
+        for ev in events {
+            match ev {
+                Event::Expose(e) if e.count == 0 => {
+                    dirty = full;
+                }
+                Event::MotionNotify(e) => {
+                    let px = e.event_x as i32;
+                    let py = e.event_y as i32;
+                    if let Some((ox, oy)) = drag_origin {
+                        if !dragging_box {
+                            if (px - ox).abs().max((py - oy).abs()) >= DRAG_THRESHOLD_PX {
+                                dragging_box = true;
+                                drag_rect = Rect::from_points(ox, oy, px, py);
+                                full_drag_transition = true;
+                            }
+                        } else {
+                            drag_rect = Rect::from_points(ox, oy, px, py);
+                            let cur_badge = canvas.drag_badge_rect(drag_rect);
+                            dirty = dirty
+                                .union(prev_drag_rect)
+                                .union(drag_rect)
+                                .expand(4)
+                                .union(prev_badge)
+                                .union(cur_badge);
+                        }
+                    }
+                }
+                Event::ButtonPress(e) => {
+                    if e.detail == 1 {
+                        drag_origin = Some((e.event_x as i32, e.event_y as i32));
+                        dragging_box = false;
+                        drag_rect = Rect::default();
+                    } else if e.detail == 3 {
+                        return Ok(None);
+                    }
+                }
+                Event::ButtonRelease(e) => {
+                    if e.detail == 1
+                        && let Some((ox, oy)) = drag_origin.take()
+                    {
+                        let final_rect =
+                            Rect::from_points(ox, oy, e.event_x as i32, e.event_y as i32)
+                                .clamp(canvas.width as i32, canvas.height as i32);
+                        if dragging_box
+                            && final_rect.w >= DRAG_THRESHOLD_PX
+                            && final_rect.h >= DRAG_THRESHOLD_PX
+                        {
+                            return Ok(Some(final_rect));
+                        }
+                        // Tiny click without drag resets cleanly so user can try again.
+                        dragging_box = false;
+                        drag_rect = Rect::default();
+                        canvas.render_region_select_hint(mon);
+                        dirty = full;
+                    }
+                }
+                Event::KeyPress(e) => {
+                    let ks = overlay.keymap.keysym(e.detail);
+                    match ks {
+                        XK_ESCAPE => return Ok(None),
+                        XK_RETURN | XK_KP_ENTER | XK_SPACE | XK_F | XK_F_UPPER if !dragging_box => {
+                            return Ok(Some(mon.clamp(canvas.width as i32, canvas.height as i32)));
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if full_drag_transition {
+            canvas.composite_drag_region(full, drag_rect);
+            prev_drag_rect = drag_rect;
+            prev_badge = canvas.drag_badge_rect(drag_rect);
+            overlay.blit(canvas, full)?;
+            overlay
+                .conn
+                .flush()
+                .map_err(|e| format!("flush failed: {e}"))?;
+        } else if !dirty.is_empty() {
+            if dragging_box {
+                let actual = canvas.composite_drag_region(dirty, drag_rect);
+                prev_drag_rect = drag_rect;
+                prev_badge = canvas.drag_badge_rect(drag_rect);
+                overlay.blit(canvas, actual)?;
+            } else {
+                overlay.blit(canvas, dirty)?;
+            }
+            overlay
+                .conn
+                .flush()
+                .map_err(|e| format!("flush failed: {e}"))?;
+        }
+    }
+}
+
+/// Interactive region editor loop with arrow pointer annotation active by default.
+fn run_editor_loop(
+    overlay: &mut OverlayWindow<'_>,
+    canvas: &mut OverlayCanvas,
+    sel: Rect,
+    mon: Rect,
+) -> Result<EditorOutcome, String> {
+    let full = Rect::new(0, 0, canvas.width as i32, canvas.height as i32);
+    let mut arrows: Vec<Arrow> = Vec::new();
+    let mut redo_stack: Vec<Arrow> = Vec::new();
+    let mut color_idx = 0usize;
+    let mut thickness = DEFAULT_ARROW_THICKNESS;
+    let mut toolbar = canvas.compute_editor_toolbar(sel, mon, thickness);
+    let mut hovered: Option<EditorAction> = None;
+
+    let mut active_start: Option<(i32, i32)> = None;
+    let mut active_arrow: Option<Arrow> = None;
+    let mut prev_active_bounds = Rect::default();
+
+    overlay.set_cursor(overlay.crosshair_cursor);
+    canvas.composite_editor(
+        full,
+        sel,
+        &arrows,
+        None,
+        ARROW_PALETTE[color_idx],
+        thickness,
+        &toolbar,
+        hovered,
+    );
+    overlay.blit(canvas, full)?;
+    overlay
+        .conn
+        .flush()
+        .map_err(|e| format!("flush failed: {e}"))?;
+
+    let clamp_to_sel = |px: i32, py: i32| -> (i32, i32) {
+        let ex = px.clamp(sel.x, (sel.right() - 1).max(sel.x));
+        let ey = py.clamp(sel.y, (sel.bottom() - 1).max(sel.y));
+        (ex, ey)
+    };
+
+    loop {
+        let events = overlay.drain_events()?;
+        let mut dirty = Rect::default();
+
+        for ev in events {
+            match ev {
+                Event::Expose(e) if e.count == 0 => {
+                    dirty = full;
+                }
+                Event::MotionNotify(e) => {
+                    let px = e.event_x as i32;
+                    let py = e.event_y as i32;
+                    if let Some((sx, sy)) = active_start {
+                        let end = clamp_to_sel(px, py);
+                        let cand = Arrow::new((sx, sy), end, ARROW_PALETTE[color_idx], thickness);
+                        active_arrow = cand.is_valid().then_some(cand);
+                        let cur_bounds = active_arrow.map_or(Rect::default(), |a| a.bounding_rect());
+                        dirty = dirty
+                            .union(prev_active_bounds)
+                            .union(cur_bounds)
+                            .expand(2);
+                        prev_active_bounds = cur_bounds;
+                        overlay.set_cursor(overlay.crosshair_cursor);
+                    } else {
+                        let next_hover = toolbar.hit_test(px, py);
+                        if next_hover != hovered {
+                            hovered = next_hover;
+                            dirty = dirty.union(toolbar.bounds);
+                        }
+                        if next_hover.is_some() {
+                            overlay.set_cursor(overlay.hand_cursor);
+                        } else if sel.contains(px, py) {
+                            overlay.set_cursor(overlay.crosshair_cursor);
+                        } else {
+                            overlay.set_cursor(overlay.ptr_cursor);
+                        }
+                    }
+                }
+                Event::ButtonPress(e) => {
+                    let px = e.event_x as i32;
+                    let py = e.event_y as i32;
+                    match e.detail {
+                        1 => {
+                            if let Some(action) = toolbar.hit_test(px, py) {
+                                match action {
+                                    EditorAction::Color => {
+                                        color_idx = (color_idx + 1) % ARROW_PALETTE.len();
+                                        dirty = dirty.union(toolbar.bounds);
+                                    }
+                                    EditorAction::Undo => {
+                                        if let Some(popped) = arrows.pop() {
+                                            let old_badge =
+                                                canvas.region_badge_rect(sel, arrows.len() + 1);
+                                            let new_badge =
+                                                canvas.region_badge_rect(sel, arrows.len());
+                                            redo_stack.push(popped);
+                                            dirty = dirty
+                                                .union(popped.bounding_rect())
+                                                .expand(2)
+                                                .union(old_badge)
+                                                .union(new_badge)
+                                                .union(toolbar.bounds);
+                                        }
+                                    }
+                                    EditorAction::Reselect => {
+                                        return Ok(EditorOutcome::Reselect);
+                                    }
+                                    EditorAction::Save => {
+                                        return Ok(EditorOutcome::Save {
+                                            region: sel,
+                                            arrows,
+                                        });
+                                    }
+                                    EditorAction::Copy => {
+                                        return Ok(EditorOutcome::Copy {
+                                            region: sel,
+                                            arrows,
+                                        });
+                                    }
+                                }
+                            } else if sel.contains(px, py) {
+                                active_start = Some((px, py));
+                                active_arrow = None;
+                                prev_active_bounds = Rect::default();
+                                overlay.set_cursor(overlay.crosshair_cursor);
+                            }
+                        }
+                        3 => {
+                            if active_start.take().is_some() {
+                                active_arrow = None;
+                                dirty = dirty.union(prev_active_bounds).expand(2);
+                                prev_active_bounds = Rect::default();
+                            } else {
+                                return Ok(EditorOutcome::Cancelled);
+                            }
+                        }
+                        4 => {
+                            let next = (thickness + 1).min(MAX_ARROW_THICKNESS);
+                            if next != thickness {
+                                thickness = next;
+                                let old_tb = toolbar.bounds;
+                                toolbar = canvas.compute_editor_toolbar(sel, mon, thickness);
+                                dirty = dirty.union(old_tb).union(toolbar.bounds);
+                            }
+                        }
+                        5 => {
+                            let next = (thickness - 1).max(MIN_ARROW_THICKNESS);
+                            if next != thickness {
+                                thickness = next;
+                                let old_tb = toolbar.bounds;
+                                toolbar = canvas.compute_editor_toolbar(sel, mon, thickness);
+                                dirty = dirty.union(old_tb).union(toolbar.bounds);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Event::ButtonRelease(e) => {
+                    if e.detail == 1
+                        && let Some((sx, sy)) = active_start.take()
+                    {
+                        let end = clamp_to_sel(e.event_x as i32, e.event_y as i32);
+                        let cand = Arrow::new((sx, sy), end, ARROW_PALETTE[color_idx], thickness);
+                        if cand.is_valid() {
+                            let old_badge = canvas.region_badge_rect(sel, arrows.len());
+                            arrows.push(cand);
+                            redo_stack.clear();
+                            let new_badge = canvas.region_badge_rect(sel, arrows.len());
+                            dirty = dirty
+                                .union(prev_active_bounds)
+                                .union(cand.bounding_rect())
+                                .expand(2)
+                                .union(old_badge)
+                                .union(new_badge)
+                                .union(toolbar.bounds);
+                        } else {
+                            dirty = dirty.union(prev_active_bounds).expand(2);
+                        }
+                        active_arrow = None;
+                        prev_active_bounds = Rect::default();
+                    }
+                }
+                Event::KeyPress(e) => {
+                    let ks = overlay.keymap.keysym(e.detail);
+                    let ctrl = e.state.contains(KeyButMask::CONTROL);
+                    let shift = e.state.contains(KeyButMask::SHIFT);
+
+                    if ks == XK_ESCAPE {
+                        if active_start.take().is_some() {
+                            active_arrow = None;
+                            dirty = dirty.union(prev_active_bounds).expand(2);
+                            prev_active_bounds = Rect::default();
+                            continue;
+                        }
+                        return Ok(EditorOutcome::Cancelled);
+                    }
+
+                    if active_start.is_some() {
+                        continue;
+                    }
+
+                    match ks {
+                        XK_RETURN | XK_KP_ENTER | XK_SPACE => {
+                            return Ok(EditorOutcome::Copy {
+                                region: sel,
+                                arrows,
+                            });
+                        }
+                        XK_C | XK_C_UPPER if ctrl => {
+                            return Ok(EditorOutcome::Copy {
+                                region: sel,
+                                arrows,
+                            });
+                        }
+                        XK_S | XK_S_UPPER => {
+                            return Ok(EditorOutcome::Save {
+                                region: sel,
+                                arrows,
+                            });
+                        }
+                        XK_R | XK_R_UPPER => {
+                            return Ok(EditorOutcome::Reselect);
+                        }
+                        XK_Z | XK_Z_UPPER if shift => {
+                            if let Some(restored) = redo_stack.pop() {
+                                let old_badge = canvas.region_badge_rect(sel, arrows.len());
+                                arrows.push(restored);
+                                let new_badge = canvas.region_badge_rect(sel, arrows.len());
+                                dirty = dirty
+                                    .union(restored.bounding_rect())
+                                    .expand(2)
+                                    .union(old_badge)
+                                    .union(new_badge)
+                                    .union(toolbar.bounds);
+                            }
+                        }
+                        XK_Y | XK_Y_UPPER if ctrl => {
+                            if let Some(restored) = redo_stack.pop() {
+                                let old_badge = canvas.region_badge_rect(sel, arrows.len());
+                                arrows.push(restored);
+                                let new_badge = canvas.region_badge_rect(sel, arrows.len());
+                                dirty = dirty
+                                    .union(restored.bounding_rect())
+                                    .expand(2)
+                                    .union(old_badge)
+                                    .union(new_badge)
+                                    .union(toolbar.bounds);
+                            }
+                        }
+                        XK_Z | XK_Z_UPPER | XK_U | XK_U_UPPER | XK_BACKSPACE => {
+                            if let Some(popped) = arrows.pop() {
+                                let old_badge = canvas.region_badge_rect(sel, arrows.len() + 1);
+                                let new_badge = canvas.region_badge_rect(sel, arrows.len());
+                                redo_stack.push(popped);
+                                dirty = dirty
+                                    .union(popped.bounding_rect())
+                                    .expand(2)
+                                    .union(old_badge)
+                                    .union(new_badge)
+                                    .union(toolbar.bounds);
+                            }
+                        }
+                        XK_C | XK_C_UPPER => {
+                            color_idx = (color_idx + 1) % ARROW_PALETTE.len();
+                            dirty = dirty.union(toolbar.bounds);
+                        }
+                        XK_1..=XK_5 => {
+                            let idx = (ks - XK_1) as usize;
+                            if idx != color_idx && idx < ARROW_PALETTE.len() {
+                                color_idx = idx;
+                                dirty = dirty.union(toolbar.bounds);
+                            }
+                        }
+                        XK_KP_1..=XK_KP_5 => {
+                            let idx = (ks - XK_KP_1) as usize;
+                            if idx != color_idx && idx < ARROW_PALETTE.len() {
+                                color_idx = idx;
+                                dirty = dirty.union(toolbar.bounds);
+                            }
+                        }
+                        XK_PLUS | XK_EQUAL | XK_BRACKETRIGHT | XK_KP_ADD => {
+                            let next = (thickness + 1).min(MAX_ARROW_THICKNESS);
+                            if next != thickness {
+                                thickness = next;
+                                let old_tb = toolbar.bounds;
+                                toolbar = canvas.compute_editor_toolbar(sel, mon, thickness);
+                                dirty = dirty.union(old_tb).union(toolbar.bounds);
+                            }
+                        }
+                        XK_MINUS | XK_BRACKETLEFT | XK_KP_SUBTRACT => {
+                            let next = (thickness - 1).max(MIN_ARROW_THICKNESS);
+                            if next != thickness {
+                                thickness = next;
+                                let old_tb = toolbar.bounds;
+                                toolbar = canvas.compute_editor_toolbar(sel, mon, thickness);
+                                dirty = dirty.union(old_tb).union(toolbar.bounds);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if !dirty.is_empty() {
+            let actual = canvas.composite_editor(
+                dirty,
+                sel,
+                &arrows,
+                active_arrow,
+                ARROW_PALETTE[color_idx],
+                thickness,
+                &toolbar,
+                hovered,
+            );
+            overlay.blit(canvas, actual)?;
+            overlay
+                .conn
+                .flush()
+                .map_err(|e| format!("flush failed: {e}"))?;
         }
     }
 }
@@ -417,7 +968,7 @@ fn handle_qr_scan<'a>(
     }
 }
 
-/// Interactive loop for the top-center picker pill + drag-anywhere Flameshot region selection.
+/// Interactive loop for the top-center picker pill + instant drag-anywhere screenshot selection.
 fn run_picker_loop(
     overlay: &mut OverlayWindow<'_>,
     canvas: &mut OverlayCanvas,
@@ -438,28 +989,7 @@ fn run_picker_loop(
     let mut prev_badge = Rect::default();
 
     loop {
-        let first_ev = overlay
-            .conn
-            .wait_for_event()
-            .map_err(|e| format!("X11 event error: {e}"))?;
-
-        // Drain any already-queued events, coalescing consecutive MotionNotify events for
-        // smooth 120Hz+ drag rendering.
-        let mut events = vec![first_ev];
-        while let Some(ev) = overlay
-            .conn
-            .poll_for_event()
-            .map_err(|e| format!("X11 poll error: {e}"))?
-        {
-            if matches!(ev, Event::MotionNotify(_))
-                && matches!(events.last(), Some(Event::MotionNotify(_)))
-            {
-                *events.last_mut().expect("non-empty") = ev;
-            } else {
-                events.push(ev);
-            }
-        }
-
+        let events = overlay.drain_events()?;
         let mut dirty = Rect::default();
         let mut full_drag_transition = false;
 
@@ -528,7 +1058,7 @@ fn run_picker_loop(
                             && final_rect.w >= DRAG_THRESHOLD_PX
                             && final_rect.h >= DRAG_THRESHOLD_PX
                         {
-                            return Ok(PickerOutcome::FlameshotRegion(final_rect));
+                            return Ok(PickerOutcome::ScreenshotRegion(final_rect));
                         }
                         // Plain click without dragging outside the pill dismisses cleanly.
                         return Ok(PickerOutcome::Cancelled);
@@ -544,8 +1074,8 @@ fn run_picker_loop(
                         continue;
                     }
                     match ks {
-                        XK_1 | XK_KP_1 | XK_F | XK_F_UPPER => {
-                            return Ok(PickerOutcome::Action(PickerAction::Flameshot));
+                        XK_1 | XK_KP_1 | XK_S | XK_S_UPPER => {
+                            return Ok(PickerOutcome::Action(PickerAction::Screenshot));
                         }
                         XK_2 | XK_KP_2 | XK_O | XK_O_UPPER => {
                             return Ok(PickerOutcome::Action(PickerAction::Ocr));
@@ -736,6 +1266,62 @@ fn exec_command(cmd: &[String]) -> Result<(), String> {
     };
     let err = Command::new(prog).args(args).exec();
     Err(format!("failed to exec '{prog}': {err}"))
+}
+
+fn finish_screenshot_copy(
+    png_bytes: &[u8],
+    region: Rect,
+    arrow_count: usize,
+    opts: &AppOptions,
+) -> Result<(), String> {
+    copy_png_to_clipboard(png_bytes)?;
+    let detail = match arrow_count {
+        0 => format!("{}×{} PNG copied to clipboard", region.w, region.h),
+        1 => format!(
+            "{}×{} PNG (1 arrow) copied to clipboard",
+            region.w, region.h
+        ),
+        n => format!(
+            "{}×{} PNG ({n} arrows) copied to clipboard",
+            region.w, region.h
+        ),
+    };
+    if opts.print_stdout {
+        println!("{detail}");
+    }
+    if opts.notify {
+        send_notification("Screenshot copied", &detail);
+    }
+    Ok(())
+}
+
+fn finish_screenshot_save(
+    png_bytes: &[u8],
+    region: Rect,
+    arrow_count: usize,
+    opts: &AppOptions,
+) -> Result<(), String> {
+    let path = match &opts.output_path {
+        Some(p) => p.clone(),
+        None => {
+            let dir = resolve_save_dir(opts.save_dir.as_deref());
+            next_screenshot_path(&dir)
+        }
+    };
+    write_png_file(&path, png_bytes)?;
+    if opts.print_stdout {
+        println!("{}", path.display());
+    }
+    if opts.notify {
+        let suffix = match arrow_count {
+            0 => String::new(),
+            1 => " · 1 arrow".to_string(),
+            n => format!(" · {n} arrows"),
+        };
+        let body = format!("{} ({}×{}{})", path.display(), region.w, region.h, suffix);
+        send_notification("Screenshot saved", &body);
+    }
+    Ok(())
 }
 
 fn finish_qr_copy(text: &str, opts: &AppOptions) -> Result<(), String> {
@@ -1014,6 +1600,27 @@ fn blit_buffer(
     Ok(())
 }
 
+pub fn copy_png_to_clipboard(png_bytes: &[u8]) -> Result<(), String> {
+    let mut child = Command::new("xclip")
+        .args(["-in", "-selection", "clipboard", "-t", "image/png"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("xclip (required for PNG clipboard copy): {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(png_bytes)
+            .map_err(|e| format!("xclip write: {e}"))?;
+    }
+    let status = child.wait().map_err(|e| format!("xclip wait: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("xclip exited with {status}"))
+    }
+}
+
 pub fn copy_to_clipboard(text: &str, copy_primary: bool) -> Result<(), String> {
     let run_clip = |program: &str, args: &[&str]| -> Result<(), String> {
         let mut child = Command::new(program)
@@ -1062,17 +1669,4 @@ fn send_notification(summary: &str, body: &str) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn flameshot_region_geometry_format_matches_cli() {
-        assert_eq!(
-            format_flameshot_region(Rect::new(120, 45, 640, 360)),
-            "640x360+120+45"
-        );
-    }
 }

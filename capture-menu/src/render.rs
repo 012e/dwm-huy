@@ -821,8 +821,8 @@ impl OverlayCanvas {
             fill_solid(&mut self.out_bgra, w, h, tb, theme.bg);
             stroke_rect(&mut self.out_bgra, w, h, tb, b, theme.border);
 
-            for i in 0..4 {
-                let dx = toolbar.buttons[i].1.right();
+            for (_, rect) in toolbar.buttons.iter().take(4) {
+                let dx = rect.right();
                 fill_solid(
                     &mut self.out_bgra,
                     w,

@@ -155,6 +155,9 @@ args:
   - no_numbat:
       help: Disable numbat expression evaluation fallback when no items match
       long: no-numbat
+  - no_fish:
+      help: Disable Fish shell autocomplete and history autosuggestions in --run mode
+      long: no-fish
   - daemon:
       help: Run resident background launcher mode (default on Windows when stdin is a TTY)
       long: daemon

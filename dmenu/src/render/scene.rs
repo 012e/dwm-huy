@@ -3,7 +3,7 @@
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::core::config::{DefaultWidth, Schemes::*};
-use crate::core::item::{Direction, Partition};
+use crate::core::item::{Direction, ItemKind, Partition};
 use crate::core::layout::TextMeasurer;
 use crate::core::menu::MenuState;
 use crate::render::font::FontEngine;
@@ -101,7 +101,7 @@ pub fn render_menu(
                     } else {
                         norm
                     };
-                    fonts.draw_text(
+                    let (_, item_trunc) = fonts.draw_text(
                         canvas,
                         ox,
                         oy + coord,
@@ -113,6 +113,33 @@ pub fn render_menu(
                         scheme.fg,
                         scheme.bg,
                     );
+                    if item_trunc.is_none() {
+                        if let ItemKind::FishCompletion {
+                            description: Some(desc),
+                            ..
+                        } = &item.kind
+                        {
+                            let tok_w = fonts.measure_text(&item.text);
+                            let gap_w = fonts.measure_text("  ");
+                            let desc_x = ox + lpad as i32 + tok_w + gap_w;
+                            let desc_w = (ox + state.w - desc_x).max(0) as u32;
+                            if desc_w > lpad {
+                                let desc_weight = if abs_idx == curr { 70 } else { 50 };
+                                let desc_fg = scheme.fg.blend(scheme.bg, desc_weight);
+                                fonts.draw_text_overlay(
+                                    canvas,
+                                    desc_x,
+                                    oy + coord,
+                                    desc_w,
+                                    state.bh,
+                                    0,
+                                    lpad,
+                                    desc,
+                                    desc_fg,
+                                );
+                            }
+                        }
+                    }
                     coord += row_step;
                 }
             }
@@ -241,6 +268,27 @@ pub fn render_menu(
         norm.bg,
     );
     let truncated_limit = truncated.map(|u| u + input_lpad as i32);
+
+    // Draw dimmed Fish-style ghost suggestion suffix after the typed input
+    if !state.ghost_suffix.is_empty() && truncated.is_none() {
+        let input_text_w = fonts.measure_text(&state.input);
+        let ghost_x = ox + x + input_lpad as i32 + input_text_w;
+        let ghost_w = (ox + x + input_box_w - ghost_x).max(0) as u32;
+        if ghost_w > lpad {
+            let ghost_fg = norm.fg.blend(norm.bg, 45);
+            fonts.draw_text_overlay(
+                canvas,
+                ghost_x,
+                oy,
+                ghost_w,
+                input_h,
+                0,
+                lpad,
+                &state.ghost_suffix,
+                ghost_fg,
+            );
+        }
+    }
 
     // Draw text cursor
     let before_cursor: String = state.input.graphemes(true).take(state.cursor).collect();

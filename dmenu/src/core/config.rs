@@ -21,6 +21,22 @@ impl RgbColor {
         ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
     }
 
+    /// Linearly blend `self` (`weight_self_pct`%) with `other` (`100 - weight_self_pct`%).
+    #[inline]
+    pub const fn blend(self, other: RgbColor, weight_self_pct: u16) -> RgbColor {
+        let w1 = if weight_self_pct > 100 {
+            100
+        } else {
+            weight_self_pct
+        };
+        let w2 = 100 - w1;
+        Self {
+            r: ((self.r as u16 * w1 + other.r as u16 * w2) / 100) as u8,
+            g: ((self.g as u16 * w1 + other.g as u16 * w2) / 100) as u8,
+            b: ((self.b as u16 * w1 + other.b as u16 * w2) / 100) as u8,
+        }
+    }
+
     /// Parse `#RGB` or `#RRGGBB` hex string (tolerating optional trailing NUL).
     pub fn parse_hex(raw: &str) -> Result<Self, String> {
         let s = raw.trim_end_matches('\0');
@@ -123,6 +139,7 @@ pub struct Config {
     pub history_file: Option<PathBuf>,
     pub history_enabled: bool,
     pub numbat_enabled: bool,
+    pub fish_enabled: bool,
     /// `Some(true)` forces resident daemon mode, `Some(false)` forces one-shot mode,
     /// `None` uses the platform default (resident Win-key daemon on Windows when stdin is a TTY,
     /// one-shot on Linux).
@@ -243,6 +260,9 @@ impl ConfigDefault {
     pub fn numbat_enabled() -> bool {
         true
     }
+    pub fn fish_enabled() -> bool {
+        cfg!(unix)
+    }
     pub fn grab_winkey() -> bool {
         true
     }
@@ -278,6 +298,7 @@ impl Default for Config {
             history_file: ConfigDefault::history_file(),
             history_enabled: ConfigDefault::history_enabled(),
             numbat_enabled: ConfigDefault::numbat_enabled(),
+            fish_enabled: ConfigDefault::fish_enabled(),
             daemon_mode: None,
             grab_winkey: ConfigDefault::grab_winkey(),
             run_mode: ConfigDefault::run_mode(),
