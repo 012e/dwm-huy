@@ -319,9 +319,8 @@ pub fn format_battery(capacity: u8, ac_online: bool) -> String {
 /// Format the complete status bar string matching `autostart/dwmbar`:
 /// `"| <cpu> <ram> | <vol> | <date> | <bat> |"`.
 pub fn format_bar_status(cpu: &str, ram: &str, vol: &str, date: &str, bat: &str) -> String {
-    let mut s = String::with_capacity(
-        cpu.len() + ram.len() + vol.len() + date.len() + bat.len() + 14,
-    );
+    let mut s =
+        String::with_capacity(cpu.len() + ram.len() + vol.len() + date.len() + bat.len() + 14);
     let _ = write!(s, "| {cpu} {ram} | {vol} | {date} | {bat} |");
     s
 }
@@ -358,7 +357,11 @@ fn read_sysfs_u8(path: &Path) -> Option<u8> {
     let mut file = File::open(path).ok()?;
     let mut buf = [0u8; 32];
     let n = read_proc_prefix(&mut file, &mut buf).ok()?;
-    std::str::from_utf8(&buf[..n]).ok()?.trim().parse::<u8>().ok()
+    std::str::from_utf8(&buf[..n])
+        .ok()?
+        .trim()
+        .parse::<u8>()
+        .ok()
 }
 
 /// Read battery capacities and AC online status from sysfs under `cfg.power_supply_root`.
@@ -1262,7 +1265,9 @@ impl<D: BarDataSource> BarCollector<D> {
             self.refresh_stats();
             let next = match self.next_stats_at {
                 Some(prev_due) if prev_due > now + STATS_SCHEDULE_LEAD => prev_due,
-                Some(prev_due) if prev_due + self.cfg.interval > now => prev_due + self.cfg.interval,
+                Some(prev_due) if prev_due + self.cfg.interval > now => {
+                    prev_due + self.cfg.interval
+                }
                 _ => now + self.cfg.interval,
             };
             self.next_stats_at = Some(next);

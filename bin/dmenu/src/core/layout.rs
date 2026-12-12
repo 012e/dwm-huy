@@ -113,8 +113,17 @@ mod tests {
 
     #[test]
     fn centered_geometry_matches_rofi_20_percent() {
-        let (x, y, w, bw) =
-            compute_window_geometry(0, 0, 1920, 1080, 320, true, true, WindowWidth::Percent(20), 3);
+        let (x, y, w, bw) = compute_window_geometry(
+            0,
+            0,
+            1920,
+            1080,
+            320,
+            true,
+            true,
+            WindowWidth::Percent(20),
+            3,
+        );
         assert_eq!(w, 384);
         assert_eq!(bw, 3);
         assert_eq!(x, (1920 - 384 - 6) / 2);

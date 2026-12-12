@@ -58,6 +58,37 @@ fn format_session_name(session_name: &str, current_window_id: &str) -> String {
 	format!("{}[{}][{}]", POPUP_PREFIX, current_window_id, session_name)
 }
 
+fn tmux_socket_from_env(tmux_env: &str) -> Option<&str> {
+	let socket = tmux_env.split(',').next()?;
+	if socket.is_empty() {
+		None
+	} else {
+		Some(socket)
+	}
+}
+
+fn build_popup_attach_command(session_name: &str, tmux_env: Option<&str>) -> Vec<String> {
+	let mut args = vec![
+		"env".to_owned(),
+		"-u".to_owned(),
+		"TMUX".to_owned(),
+		"-u".to_owned(),
+		"TMUX_PANE".to_owned(),
+		"tmux".to_owned(),
+	];
+	if let Some(socket) = tmux_env.and_then(tmux_socket_from_env) {
+		args.push("-S".to_owned());
+		args.push(socket.to_owned());
+	}
+	args.extend([
+		"new-session".to_owned(),
+		"-A".to_owned(),
+		"-s".to_owned(),
+		session_name.to_owned(),
+	]);
+	args
+}
+
 fn parse_legacy_popup_name(name: &str) -> Option<(&str, &str)> {
 	let rest = name.strip_prefix("popup-[")?;
 	let (win_id, rest) = rest.split_once("][")?;
@@ -235,9 +266,15 @@ impl Session {
 	pub fn show_popup(&self) -> Result<()> {
 		if let state::State::Normal = self.state {
 			self.ensure_popup_session_exist()?;
+			let tmux_env = std::env::var("TMUX").ok();
 			open_popup(PopupConfig {
-				// Using the more robust 'new -A' approach from the incoming branch
-				command: Some("tmux new -A -s ".to_owned() + &self.get_popup_session_name()),
+				// Unset TMUX/TMUX_PANE so nested tmux attach inside display-popup
+				// never fails with "sessions should be nested with care", and pass
+				// direct argv to avoid shell globbing on `[...]` in session names.
+				command: Some(build_popup_attach_command(
+					&self.get_popup_session_name(),
+					tmux_env.as_deref(),
+				)),
 				path: self.current_path.clone(),
 				height: Some(80),
 				width: Some(80),
@@ -260,10 +297,11 @@ impl Session {
 		}: NewCommandPaneConfig,
 	) -> Result<()> {
 		self.ensure_popup_session_exist()?;
+		let exact_session_target = format!("={}:", self.get_popup_session_name());
 		let mut cmd = Command::new("tmux");
 		cmd.arg("new-window")
 			.arg("-t")
-			.arg(&self.get_popup_session_name())
+			.arg(&exact_session_target)
 			.arg("-n")
 			.arg(name.unwrap_or("cmdRunner".to_owned()))
 			.arg(command)
@@ -273,7 +311,7 @@ impl Session {
 			Command::new("tmux")
 				.arg("set-hook")
 				.arg("-t")
-				.arg(&self.get_popup_session_name())
+				.arg(&exact_session_target)
 				.arg("pane-exited")
 				.arg("detach")
 				.status()?;
@@ -299,7 +337,7 @@ impl Session {
 		if tmux::commands::has_session(popup_session_name.clone())? {
 			return Ok(());
 		}
-		let exact_target = format!("={popup_session_name}");
+		let exact_target = format!("={popup_session_name}:");
 		Command::new("tmux")
 			.args([
 				"new-session",
@@ -399,5 +437,59 @@ W\t$0\t@0
 W\t$1\t@1
 ";
 		assert!(find_orphan_popups(dump).is_empty());
+	}
+
+	#[test]
+	fn builds_popup_attach_command_unsetting_tmux_and_preserving_socket() {
+		assert_eq!(
+			build_popup_attach_command(
+				"popup-[@2][157878]",
+				Some("/tmp/tmux-1000/default,157661,1"),
+			),
+			vec![
+				"env",
+				"-u",
+				"TMUX",
+				"-u",
+				"TMUX_PANE",
+				"tmux",
+				"-S",
+				"/tmp/tmux-1000/default",
+				"new-session",
+				"-A",
+				"-s",
+				"popup-[@2][157878]",
+			]
+		);
+		assert_eq!(
+			build_popup_attach_command("popup-[@2][157878]", None),
+			vec![
+				"env",
+				"-u",
+				"TMUX",
+				"-u",
+				"TMUX_PANE",
+				"tmux",
+				"new-session",
+				"-A",
+				"-s",
+				"popup-[@2][157878]",
+			]
+		);
+		assert_eq!(
+			build_popup_attach_command("popup-[@2][157878]", Some("")),
+			vec![
+				"env",
+				"-u",
+				"TMUX",
+				"-u",
+				"TMUX_PANE",
+				"tmux",
+				"new-session",
+				"-A",
+				"-s",
+				"popup-[@2][157878]",
+			]
+		);
 	}
 }

@@ -653,11 +653,7 @@ impl<B: X11Backend> WindowManager<B> {
         let mut ltsym = m_snap.ltsymbol.clone();
         if m_snap.cur_layout() == LayoutKind::Monocle {
             let tiled = self.next_tiled(&m_snap);
-            let top_tiled = m_snap
-                .stack
-                .iter()
-                .copied()
-                .find(|sw| tiled.contains(sw));
+            let top_tiled = m_snap.stack.iter().copied().find(|sw| tiled.contains(sw));
             ltsym = pure::compute_monocle_label(&tiled, top_tiled);
             if let Some(m) = self.mons.get_mut(mon_id) {
                 m.ltsymbol = ltsym.clone();
@@ -929,13 +925,13 @@ impl<B: X11Backend> WindowManager<B> {
     }
 
     pub fn send_event(&mut self, win: Window, proto: Atom, mask: u64, data: [u64; 5]) -> bool {
-        let (exists_proto, mt) =
-            if proto == self.wmatoms.take_focus || proto == self.wmatoms.delete {
-                let protos = self.x11.get_wm_protocols(win);
-                (protos.contains(&proto), self.wmatoms.protocols)
-            } else {
-                (true, proto)
-            };
+        let (exists_proto, mt) = if proto == self.wmatoms.take_focus || proto == self.wmatoms.delete
+        {
+            let protos = self.x11.get_wm_protocols(win);
+            (protos.contains(&proto), self.wmatoms.protocols)
+        } else {
+            (true, proto)
+        };
         if exists_proto {
             self.x11.send_client_message(win, mt, mask, data);
         }
@@ -1009,7 +1005,8 @@ impl<B: X11Backend> WindowManager<B> {
             return;
         }
         let num_codes = syms.len() / (skip as usize);
-        let mut grabbed = std::collections::HashSet::with_capacity(self.cfg.keys.len() * modifiers.len());
+        let mut grabbed =
+            std::collections::HashSet::with_capacity(self.cfg.keys.len() * modifiers.len());
         for idx in 0..num_codes {
             let k = start_code + idx as u32;
             let ks = syms[idx * (skip as usize)];
@@ -1070,8 +1067,7 @@ impl<B: X11Backend> WindowManager<B> {
 
         match target {
             Some(w) => {
-                let Some((c_mon, c_urgent)) =
-                    self.clients.get(&w).map(|c| (c.mon, c.isurgent))
+                let Some((c_mon, c_urgent)) = self.clients.get(&w).map(|c| (c.mon, c.isurgent))
                 else {
                     return;
                 };
@@ -1153,10 +1149,7 @@ impl<B: X11Backend> WindowManager<B> {
         let net_name = self.x11.get_text_prop(win, self.netatoms.wm_name);
         let name = match net_name {
             Some(s) if !s.is_empty() => s,
-            _ => self
-                .x11
-                .get_text_prop(win, XA_WM_NAME)
-                .unwrap_or_default(),
+            _ => self.x11.get_text_prop(win, XA_WM_NAME).unwrap_or_default(),
         };
         let final_name = if name.is_empty() {
             "broken".to_string()
@@ -1169,9 +1162,7 @@ impl<B: X11Backend> WindowManager<B> {
     }
 
     pub fn update_window_type(&mut self, win: Window) {
-        let state = self
-            .x11
-            .get_atom_prop(win, self.netatoms.wm_state, XA_ATOM);
+        let state = self.x11.get_atom_prop(win, self.netatoms.wm_state, XA_ATOM);
         let wtype = self
             .x11
             .get_atom_prop(win, self.netatoms.wm_window_type, XA_ATOM);
@@ -1644,8 +1635,13 @@ impl<B: X11Backend> WindowManager<B> {
                 self.x11.map_raised(ic.win);
                 w += self.cfg.systray_spacing;
                 ic.x = w;
-                self.x11
-                    .move_resize_window(ic.win, ic.x, 0, ic.w.max(1) as u32, ic.h.max(1) as u32);
+                self.x11.move_resize_window(
+                    ic.win,
+                    ic.x,
+                    0,
+                    ic.w.max(1) as u32,
+                    ic.h.max(1) as u32,
+                );
                 w += ic.w;
             }
         }
@@ -1668,8 +1664,9 @@ impl<B: X11Backend> WindowManager<B> {
         } else {
             CW_X | CW_Y | CW_WIDTH | CW_HEIGHT
         };
-        self.x11
-            .configure_window(tray_win, mask, x, m.bar_y, final_w, self.bh, 0, m.barwin, ABOVE);
+        self.x11.configure_window(
+            tray_win, mask, x, m.bar_y, final_w, self.bh, 0, m.barwin, ABOVE,
+        );
         self.x11.map_window(tray_win);
         self.x11.fill_systray_bg(
             tray_win,
@@ -2639,11 +2636,7 @@ impl<B: X11Backend> WindowManager<B> {
                         for mid in 0..self.mons.len() {
                             if let Some(m) = self.mons.get(mid).cloned() {
                                 for cw in m.clients {
-                                    if self
-                                        .clients
-                                        .get(&cw)
-                                        .is_some_and(|c| c.isfullscreen)
-                                    {
+                                    if self.clients.get(&cw).is_some_and(|c| c.isfullscreen) {
                                         self.resize_client(cw, m.mx, m.my, m.mw, m.mh, true);
                                     }
                                 }
@@ -2806,7 +2799,9 @@ impl<B: X11Backend> WindowManager<B> {
                     .cfg
                     .keys
                     .iter()
-                    .filter(|kb| kb.keysym == ks && pure::clean_mask(nl, kb.modifier) == clean_state)
+                    .filter(|kb| {
+                        kb.keysym == ks && pure::clean_mask(nl, kb.modifier) == clean_state
+                    })
                     .map(|kb| kb.action.clone())
                     .collect();
                 for act in actions {
@@ -2918,12 +2913,7 @@ impl<B: X11Backend> WindowManager<B> {
                             }
                             if let Some(c_after) = self.clients.get(&win).cloned() {
                                 let (_, nx, ny, nw, nh) = self.apply_size_hints(
-                                    win,
-                                    c_after.x,
-                                    c_after.y,
-                                    c_after.w,
-                                    c_after.h,
-                                    false,
+                                    win, c_after.x, c_after.y, c_after.w, c_after.h, false,
                                 );
                                 self.resize_client(win, nx, ny, nw, nh, false);
                             }
@@ -2953,12 +2943,7 @@ impl<B: X11Backend> WindowManager<B> {
                             && !c_after.isfullscreen
                         {
                             let (_, nx, ny, nw, nh) = self.apply_size_hints(
-                                win,
-                                c_after.x,
-                                c_after.y,
-                                c_after.w,
-                                c_after.h,
-                                false,
+                                win, c_after.x, c_after.y, c_after.w, c_after.h, false,
                             );
                             self.resize_client(win, nx, ny, nw, nh, false);
                             self.x11.raise_window(win);
@@ -3053,8 +3038,7 @@ impl<B: X11Backend> WindowManager<B> {
             }
             let async_path = dir.join("autostart");
             if util::is_executable(&async_path) {
-                self.x11
-                    .spawn(&[async_path.to_string_lossy().into_owned()]);
+                self.x11.spawn(&[async_path.to_string_lossy().into_owned()]);
                 ran_override_script = true;
             }
         }

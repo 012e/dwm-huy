@@ -340,7 +340,9 @@ pub fn run_app(opts: AppOptions) -> Result<(), String> {
 
     // Fast path: `--qr` skips the picker bar completely.
     if opts.direct_qr {
-        return handle_qr_scan(&conn, screen_num, base_bgra, width, height, mon, &opts, None);
+        return handle_qr_scan(
+            &conn, screen_num, base_bgra, width, height, mon, &opts, None,
+        );
     }
 
     let mut canvas = OverlayCanvas::new(
@@ -387,7 +389,13 @@ pub fn run_app(opts: AppOptions) -> Result<(), String> {
                 height,
                 mon,
                 &opts,
-                Some((overlay, canvas.font, canvas.sub_font, canvas.theme, canvas.picker)),
+                Some((
+                    overlay,
+                    canvas.font,
+                    canvas.sub_font,
+                    canvas.theme,
+                    canvas.picker,
+                )),
             )
         }
     }
@@ -626,11 +634,9 @@ fn run_editor_loop(
                         let end = clamp_to_sel(px, py);
                         let cand = Arrow::new((sx, sy), end, ARROW_PALETTE[color_idx], thickness);
                         active_arrow = cand.is_valid().then_some(cand);
-                        let cur_bounds = active_arrow.map_or(Rect::default(), |a| a.bounding_rect());
-                        dirty = dirty
-                            .union(prev_active_bounds)
-                            .union(cur_bounds)
-                            .expand(2);
+                        let cur_bounds =
+                            active_arrow.map_or(Rect::default(), |a| a.bounding_rect());
+                        dirty = dirty.union(prev_active_bounds).union(cur_bounds).expand(2);
                         prev_active_bounds = cur_bounds;
                         overlay.set_cursor(overlay.crosshair_cursor);
                     } else {
@@ -933,31 +939,31 @@ fn handle_qr_scan<'a>(
             finish_qr_copy(&qrs[0].text, opts)
         }
         _ => {
-            let (mut overlay, mut canvas) = if let Some((ov, font, sub_font, theme, picker)) = existing
-            {
-                let c = OverlayCanvas {
-                    width,
-                    height,
-                    out_bgra: vec![0u8; base_bgra.len()],
-                    base_bgra,
-                    font,
-                    sub_font,
-                    theme,
-                    picker,
+            let (mut overlay, mut canvas) =
+                if let Some((ov, font, sub_font, theme, picker)) = existing {
+                    let c = OverlayCanvas {
+                        width,
+                        height,
+                        out_bgra: vec![0u8; base_bgra.len()],
+                        base_bgra,
+                        font,
+                        sub_font,
+                        theme,
+                        picker,
+                    };
+                    (ov, c)
+                } else {
+                    let ov = OverlayWindow::open(conn, screen_num, XC_LEFT_PTR)?;
+                    let c = OverlayCanvas::new(
+                        width,
+                        height,
+                        base_bgra,
+                        mon,
+                        &opts.font,
+                        Theme::from_dwm_config(),
+                    );
+                    (ov, c)
                 };
-                (ov, c)
-            } else {
-                let ov = OverlayWindow::open(conn, screen_num, XC_LEFT_PTR)?;
-                let c = OverlayCanvas::new(
-                    width,
-                    height,
-                    base_bgra,
-                    mon,
-                    &opts.font,
-                    Theme::from_dwm_config(),
-                );
-                (ov, c)
-            };
 
             let chosen = run_multi_qr_loop(&mut overlay, &mut canvas, &qrs, mon)?;
             overlay.close();
@@ -1033,9 +1039,7 @@ fn run_picker_loop(
                     let px = e.event_x as i32;
                     let py = e.event_y as i32;
                     if e.detail == 1 {
-                        if !dragging_box
-                            && let Some(idx) = canvas.picker.hit_test(px, py)
-                        {
+                        if !dragging_box && let Some(idx) = canvas.picker.hit_test(px, py) {
                             return Ok(PickerOutcome::Action(PickerAction::ALL[idx]));
                         }
                         if !canvas.picker.bounds.contains(px, py) {
@@ -1400,14 +1404,24 @@ fn active_monitor_rect(conn: &RustConnection, screen_num: usize) -> Rect {
     }
     if let Some((px, py)) = ptr {
         for s in &reply.screen_info {
-            let r = Rect::new(s.x_org as i32, s.y_org as i32, s.width as i32, s.height as i32);
+            let r = Rect::new(
+                s.x_org as i32,
+                s.y_org as i32,
+                s.width as i32,
+                s.height as i32,
+            );
             if r.contains(px, py) {
                 return r;
             }
         }
     }
     let s = &reply.screen_info[0];
-    Rect::new(s.x_org as i32, s.y_org as i32, s.width as i32, s.height as i32)
+    Rect::new(
+        s.x_org as i32,
+        s.y_org as i32,
+        s.width as i32,
+        s.height as i32,
+    )
 }
 
 fn grab_inputs_with_retry(
@@ -1559,7 +1573,10 @@ fn blit_buffer(
     let dw = r.w as usize;
     let dh = r.h as usize;
     let row_bytes = dw * 4;
-    let max_req = conn.maximum_request_bytes().saturating_sub(64).max(row_bytes);
+    let max_req = conn
+        .maximum_request_bytes()
+        .saturating_sub(64)
+        .max(row_bytes);
     let rows_per_chunk = (max_req / row_bytes).max(1).min(dh);
 
     let mut row_off = 0usize;

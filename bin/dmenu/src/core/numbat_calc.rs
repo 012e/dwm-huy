@@ -267,11 +267,8 @@ impl NumbatEvaluator {
         {
             return false;
         }
-        let _ = ctx.interpret_with_settings(
-            &mut settings,
-            EXTRA_CURRENCIES_NBT,
-            CodeSource::Internal,
-        );
+        let _ =
+            ctx.interpret_with_settings(&mut settings, EXTRA_CURRENCIES_NBT, CodeSource::Internal);
         true
     }
 
@@ -733,7 +730,10 @@ mod tests {
             EvalOutcome::Value(s) => assert!(s.ends_with("CHF"), "unexpected: {}", s),
             other => panic!("unexpected VND->CHF outcome: {:?}", other),
         }
-        assert!(tmp.exists(), "expected exchange-rates cache file to be created");
+        assert!(
+            tmp.exists(),
+            "expected exchange-rates cache file to be created"
+        );
 
         let _ = fs::remove_file(&tmp);
     }

@@ -74,7 +74,12 @@ impl Arrow {
         let min_y = self.start.1.min(self.end.1) - pad;
         let max_x = self.start.0.max(self.end.0) + pad;
         let max_y = self.start.1.max(self.end.1) + pad;
-        Rect::new(min_x, min_y, (max_x - min_x + 1).max(0), (max_y - min_y + 1).max(0))
+        Rect::new(
+            min_x,
+            min_y,
+            (max_x - min_x + 1).max(0),
+            (max_y - min_y + 1).max(0),
+        )
     }
 
     fn length(&self) -> f32 {
@@ -110,16 +115,7 @@ fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
 /// Exact signed distance from point `p` to triangle `(a, b, c)` (negative inside).
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn sd_triangle(
-    px: f32,
-    py: f32,
-    ax: f32,
-    ay: f32,
-    bx: f32,
-    by: f32,
-    cx: f32,
-    cy: f32,
-) -> f32 {
+fn sd_triangle(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 {
     let e0x = bx - ax;
     let e0y = by - ay;
     let e1x = cx - bx;
@@ -188,7 +184,10 @@ pub fn draw_arrow_bgra(buf: &mut [u8], width: i32, height: i32, arrow: Arrow, cl
     let nx = -uy;
     let ny = ux;
 
-    let radius = (arrow.thickness.clamp(MIN_ARROW_THICKNESS, MAX_ARROW_THICKNESS) as f32) * 0.5;
+    let radius = (arrow
+        .thickness
+        .clamp(MIN_ARROW_THICKNESS, MAX_ARROW_THICKNESS) as f32)
+        * 0.5;
     let head_len = arrow_head_len(arrow.thickness, len);
     let head_half_w = head_len * 0.48;
 
@@ -208,7 +207,11 @@ pub fn draw_arrow_bgra(buf: &mut [u8], width: i32, height: i32, arrow: Arrow, cl
     let outline_w = 1.25f32;
     let max_perp = head_half_w.max(radius) + outline_w + 1.5;
 
-    let (cr, cg, cb) = (arrow.color.0 as f32, arrow.color.1 as f32, arrow.color.2 as f32);
+    let (cr, cg, cb) = (
+        arrow.color.0 as f32,
+        arrow.color.1 as f32,
+        arrow.color.2 as f32,
+    );
     let stride = width as usize;
 
     for py in ry0..ry1 {

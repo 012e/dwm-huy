@@ -159,9 +159,18 @@ impl Config {
         self.schemes[s as usize]
     }
 
-    pub fn set_color(&mut self, scheme: Schemes, slot: Clrs, hex: &str, flag: &str) -> CompResult<()> {
+    pub fn set_color(
+        &mut self,
+        scheme: Schemes,
+        slot: Clrs,
+        hex: &str,
+        flag: &str,
+    ) -> CompResult<()> {
         let color = RgbColor::parse_hex(hex).map_err(|_| {
-            Die::Stderr(format!("{}: Color must be in hex format (#123456 or #123)", flag))
+            Die::Stderr(format!(
+                "{}: Color must be in hex format (#123456 or #123)",
+                flag
+            ))
         })?;
         match slot {
             ColFg => self.schemes[scheme as usize].fg = color,
@@ -227,13 +236,25 @@ impl ConfigDefault {
     pub fn schemes() -> [ColorPair; SCHEME_COUNT] {
         [
             // SchemeNorm: fg #eeeeee, bg #222222
-            ColorPair::new(RgbColor::new(0xee, 0xee, 0xee), RgbColor::new(0x22, 0x22, 0x22)),
+            ColorPair::new(
+                RgbColor::new(0xee, 0xee, 0xee),
+                RgbColor::new(0x22, 0x22, 0x22),
+            ),
             // SchemeSel: fg #eeeeee, bg #005577
-            ColorPair::new(RgbColor::new(0xee, 0xee, 0xee), RgbColor::new(0x00, 0x55, 0x77)),
+            ColorPair::new(
+                RgbColor::new(0xee, 0xee, 0xee),
+                RgbColor::new(0x00, 0x55, 0x77),
+            ),
             // SchemeOut: fg #000000, bg #00ffff
-            ColorPair::new(RgbColor::new(0x00, 0x00, 0x00), RgbColor::new(0x00, 0xff, 0xff)),
+            ColorPair::new(
+                RgbColor::new(0x00, 0x00, 0x00),
+                RgbColor::new(0x00, 0xff, 0xff),
+            ),
             // SchemeBorder: fg = separator (#225577), bg = outer border (#005577)
-            ColorPair::new(RgbColor::new(0x22, 0x55, 0x77), RgbColor::new(0x00, 0x55, 0x77)),
+            ColorPair::new(
+                RgbColor::new(0x22, 0x55, 0x77),
+                RgbColor::new(0x00, 0x55, 0x77),
+            ),
         ]
     }
     pub fn nostdin() -> bool {
@@ -365,9 +386,18 @@ mod tests {
 
     #[test]
     fn parses_short_and_full_hex_colors() {
-        assert_eq!(RgbColor::parse_hex("#222222").unwrap(), RgbColor::new(0x22, 0x22, 0x22));
-        assert_eq!(RgbColor::parse_hex("#05f").unwrap(), RgbColor::new(0x00, 0x55, 0xff));
-        assert_eq!(RgbColor::parse_hex("#005577\0").unwrap(), RgbColor::new(0x00, 0x55, 0x77));
+        assert_eq!(
+            RgbColor::parse_hex("#222222").unwrap(),
+            RgbColor::new(0x22, 0x22, 0x22)
+        );
+        assert_eq!(
+            RgbColor::parse_hex("#05f").unwrap(),
+            RgbColor::new(0x00, 0x55, 0xff)
+        );
+        assert_eq!(
+            RgbColor::parse_hex("#005577\0").unwrap(),
+            RgbColor::new(0x00, 0x55, 0x77)
+        );
         assert!(RgbColor::parse_hex("005577").is_err());
         assert!(RgbColor::parse_hex("#12345").is_err());
     }

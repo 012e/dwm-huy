@@ -39,7 +39,13 @@ pub fn render_menu(
     let border = state.config.scheme(SchemeBorder);
 
     // Clear inner background
-    canvas.fill_rect(ox, oy, state.w.max(0) as u32, state.h.max(0) as u32, norm.bg);
+    canvas.fill_rect(
+        ox,
+        oy,
+        state.w.max(0) as u32,
+        state.h.max(0) as u32,
+        norm.bg,
+    );
 
     let vertical = state.is_vertical();
     let input_h = if vertical { state.input_h } else { state.bh };
@@ -279,8 +285,8 @@ pub fn render_menu(
 
     // Draw text cursor
     let before_cursor: String = state.input.graphemes(true).take(state.cursor).collect();
-    let curpos = fonts.measure_text(&before_cursor) + input_lpad as i32
-        - if input_lpad > 0 { 1 } else { 0 };
+    let curpos =
+        fonts.measure_text(&before_cursor) + input_lpad as i32 - if input_lpad > 0 { 1 } else { 0 };
     if curpos < truncated_limit.unwrap_or(input_box_w - lpad as i32) {
         let tallest = fonts.primary_font_height();
         let cy = oy + (input_h.saturating_sub(tallest)) as i32 / 2 + 2;

@@ -3,7 +3,7 @@ use std::process::Command;
 use color_eyre::eyre::Result;
 
 pub struct PopupConfig {
-	pub command: Option<String>,
+	pub command: Option<Vec<String>>,
 	pub path: String,
 	pub height: Option<usize>,
 	pub width: Option<usize>,
@@ -29,7 +29,7 @@ pub fn open_popup(
 	}
 
 	if let Some(command) = command {
-		cmd.arg("-E").arg(command);
+		cmd.arg("-E").args(command);
 	}
 
 	cmd.status()?;

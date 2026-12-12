@@ -450,7 +450,13 @@ pub trait X11Backend {
     fn get_modifier_mapping(&mut self) -> (usize, Vec<u8>);
     fn keysym_to_keycode(&mut self, ks: KeySym) -> u8;
     fn keycode_to_keysym(&mut self, keycode: u32, idx: u32) -> KeySym;
-    fn refresh_keyboard_mapping(&mut self, win: Window, request: u32, first_keycode: u32, count: u32);
+    fn refresh_keyboard_mapping(
+        &mut self,
+        win: Window,
+        request: u32,
+        first_keycode: u32,
+        count: u32,
+    );
     fn set_input_focus(&mut self, win: Window);
 
     // Queries & Properties

@@ -32,8 +32,8 @@ fn live_x11_drw_and_posix_roundtrips() {
         ..Default::default()
     };
 
-    let mut backend = X11rbBackend::connect(None, &cfg, false)
-        .expect("live_x11 test requires an active DISPLAY");
+    let mut backend =
+        X11rbBackend::connect(None, &cfg, false).expect("live_x11 test requires an active DISPLAY");
 
     let sw = backend.display_width();
     let sh = backend.display_height();
@@ -146,7 +146,9 @@ fn live_x11_drw_and_posix_roundtrips() {
         long_title.as_bytes(),
     )
     .unwrap();
-    let trunc = backend.get_text_prop(w, XA_WM_NAME).expect("truncated title");
+    let trunc = backend
+        .get_text_prop(w, XA_WM_NAME)
+        .expect("truncated title");
     assert_eq!(trunc.len(), 255);
 
     // Invalid UTF-8 raw bytes -> Drw::text_bytes & Drw::fontset_get_width_bytes

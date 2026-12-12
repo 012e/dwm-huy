@@ -77,9 +77,7 @@ impl WakePipe {
 
     fn drain(&self) {
         let mut buf = [0u8; 64];
-        unsafe {
-            while libc::read(self.read_fd, buf.as_mut_ptr() as *mut c_void, buf.len()) > 0 {}
-        }
+        unsafe { while libc::read(self.read_fd, buf.as_mut_ptr() as *mut c_void, buf.len()) > 0 {} }
     }
 }
 
@@ -299,14 +297,7 @@ impl X11Context {
                 if requested_mon < 0
                     && area == 0
                     && XQueryPointer(
-                        self.dpy,
-                        self.root,
-                        &mut dw,
-                        &mut dw,
-                        &mut px,
-                        &mut py,
-                        &mut di,
-                        &mut di,
+                        self.dpy, self.root, &mut dw, &mut dw, &mut px, &mut py, &mut di, &mut di,
                         &mut du,
                     ) != 0
                 {
@@ -465,10 +456,8 @@ impl X11Context {
                 let b_shift = vis.blue_mask.trailing_zeros();
                 for row in 0..h as usize {
                     let src_row = &src[row * src_stride..row * src_stride + w as usize];
-                    let dst_row = std::slice::from_raw_parts_mut(
-                        raw.add(row * w as usize),
-                        w as usize,
-                    );
+                    let dst_row =
+                        std::slice::from_raw_parts_mut(raw.add(row * w as usize), w as usize);
                     if standard_xrgb {
                         dst_row.copy_from_slice(src_row);
                     } else {
@@ -564,11 +553,9 @@ impl X11Context {
                 &mut prop,
             );
             if ok == 0 && !prop.is_null() {
-                let raw = String::from_utf8_lossy(std::slice::from_raw_parts(
-                    prop,
-                    nitems as usize,
-                ))
-                .into_owned();
+                let raw =
+                    String::from_utf8_lossy(std::slice::from_raw_parts(prop, nitems as usize))
+                        .into_owned();
                 XFree(prop as *mut c_void);
                 Some(raw)
             } else {
@@ -814,11 +801,7 @@ fn discover_path_executables(path_env: &str, cache_path: Option<&Path>) -> Vec<S
     names
 }
 
-fn discover_path_items(
-    fonts: &mut FontEngine,
-    lrpad: i32,
-    measure_widths: bool,
-) -> Vec<Item> {
+fn discover_path_items(fonts: &mut FontEngine, lrpad: i32, measure_widths: bool) -> Vec<Item> {
     let path_env = std::env::var("PATH").unwrap_or_default();
     let cache_path = default_path_cache_path();
     let names = discover_path_executables(&path_env, cache_path.as_deref());
@@ -868,6 +851,8 @@ fn is_simple_executable(cmdline: &str) -> bool {
 
 const TMUX_MAX_DEAD_WINDOWS: usize = 20;
 const TMUX_WINDOW_NAME_MAX_CHARS: usize = 24;
+const TMUX_DMENU_HOOK_SLOT: &str = "after-new-window[99]";
+const TMUX_DMENU_WINDOW_TAG: &str = "@dmenu_run";
 const TMUX_FORWARD_ENV: &[&str] = &[
     "DISPLAY",
     "XAUTHORITY",
@@ -952,7 +937,8 @@ fn select_dead_windows_to_prune(list_output: &str, max_dead: usize) -> Vec<Strin
         };
         let dead = parts.next() == Some("1");
         let active = parts.next() == Some("1");
-        if dead {
+        let is_dmenu = parts.next() == Some("1");
+        if dead && is_dmenu {
             total_dead += 1;
             if !active {
                 let numeric_id = win_id
@@ -988,7 +974,7 @@ fn prune_dead_tmux_windows(exact_session: &str, socket: Option<&str>, max_dead: 
             "-t",
             exact_session,
             "-F",
-            "#{window_id}\t#{pane_dead}\t#{window_active}",
+            "#{window_id}\t#{pane_dead}\t#{window_active}\t#{@dmenu_run}",
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -1037,18 +1023,24 @@ fn spawn_command_in_tmux_with_socket(
     let shell = user_shell();
     // Avoid passing standalone ";" as an argv token, which tmux parses as a command separator.
     let safe_cmd = if trimmed == ";" { " ;" } else { trimmed };
+    let hook_cmd = format!(
+        "set-option -w remain-on-exit on ; set-option -w {} 1 ; set-hook -u {}",
+        TMUX_DMENU_WINDOW_TAG, TMUX_DMENU_HOOK_SLOT
+    );
 
-    // Fast path: session already exists. Install/refresh the session-scoped hook first so
-    // `remain-on-exit on` applies synchronously to the newly created window (even for instant exits).
+    // Fast path: session already exists. Install a one-shot session hook so `remain-on-exit on`
+    // and `@dmenu_run 1` apply synchronously only to this newly created background window
+    // (even for instant exits), without affecting windows opened manually in the session later.
     let mut existing = tmux_command(socket);
     existing.args([
         "set-hook",
         "-t",
         &exact_target,
-        "after-new-window",
-        "set-option -w remain-on-exit on",
+        TMUX_DMENU_HOOK_SLOT,
+        &hook_cmd,
         ";",
         "new-window",
+        "-d",
         "-t",
         &exact_target,
         "-n",
@@ -1062,8 +1054,8 @@ fn spawn_command_in_tmux_with_socket(
         return true;
     }
 
-    // Cold start: create the detached session with our command as its first window and attach
-    // `remain-on-exit on` + the `after-new-window` hook scoped exclusively to this session.
+    // Cold start: create the detached session with our command as its first window and mark only
+    // that window with `remain-on-exit on` and `@dmenu_run 1`.
     let mut create = tmux_command(socket);
     create.args(["new-session", "-d", "-s", session, "-n", &win_name]);
     push_tmux_env_args(&mut create);
@@ -1076,11 +1068,12 @@ fn spawn_command_in_tmux_with_socket(
         "remain-on-exit",
         "on",
         ";",
-        "set-hook",
+        "set-option",
+        "-w",
         "-t",
         &exact_target,
-        "after-new-window",
-        "set-option -w remain-on-exit on",
+        TMUX_DMENU_WINDOW_TAG,
+        "1",
     ]);
 
     create.status().is_ok_and(|s| s.success())
@@ -1170,8 +1163,7 @@ pub fn run(config: Config) -> CompResult<()> {
             (true, false, false) => "stdio rpath wpath cpath",
             (false, false, false) => "stdio rpath",
         };
-        pledge::pledge(promises, None)
-            .map_err(|_| Die::Stderr("Could not pledge".to_owned()))?;
+        pledge::pledge(promises, None).map_err(|_| Die::Stderr("Could not pledge".to_owned()))?;
     }
 
     let mon = x11.detect_monitor(parentwin, state.config.mon)?;
@@ -1373,10 +1365,8 @@ mod tests {
 
     #[test]
     fn discovers_and_caches_path_executables() {
-        let base = std::env::temp_dir().join(format!(
-            "dmenu-path-discover-test-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("dmenu-path-discover-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let bin1 = base.join("bin1");
         let bin2 = base.join("bin2");
@@ -1425,14 +1415,16 @@ mod tests {
     #[test]
     fn select_dead_windows_to_prune_keeps_live_active_and_newest_dead() {
         let listing = "\
-@10\t1\t0
-@2\t1\t0
-@5\t0\t0
-@12\t1\t0
-@15\t1\t1
+@1\t1\t0\t
+@10\t1\t0\t1
+@2\t1\t0\t1
+@5\t0\t0\t1
+@12\t1\t0\t1
+@15\t1\t1\t1
 ";
-        // 4 dead total (3 inactive: @2, @10, @12; 1 active: @15), 1 live (@5).
-        // With max_dead = 2, prune oldest 2 inactive dead windows: @2 and @10.
+        // 4 dead dmenu windows (3 inactive: @2, @10, @12; 1 active: @15),
+        // 1 live dmenu window (@5), and 1 non-dmenu dead window (@1, untouched).
+        // With max_dead = 2, prune oldest 2 inactive dead dmenu windows: @2 and @10.
         assert_eq!(
             select_dead_windows_to_prune(listing, 2),
             vec!["@2".to_owned(), "@10".to_owned()]
@@ -1469,102 +1461,163 @@ mod tests {
         let sock = format!("dmenu-test-{}", std::process::id());
         let _guard = TmuxTestGuard(sock.clone());
 
-        // Create a prefix-matching session "runner" first to ensure exact "=run" targeting
-        // never collides with other sessions.
-        let status = Command::new("tmux")
-            .args(["-L", &sock, "new-session", "-d", "-s", "runner", "sleep 30"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success());
+        // Create a prefix-matching session "floaty-extra" and an existing interactive "floaty"
+        // session with a live shell window so we can verify exact targeting and background `-d`.
+        for (sess, win_name) in [("floaty-extra", "other"), ("floaty", "main-shell")] {
+            let status = Command::new("tmux")
+                .args([
+                    "-L",
+                    &sock,
+                    "new-session",
+                    "-d",
+                    "-s",
+                    sess,
+                    "-n",
+                    win_name,
+                    "sleep 30",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
 
-        // Spawn 4 commands into session "run" with max_dead = 2.
+        // Spawn 4 commands into existing session "floaty" with max_dead = 2.
         assert!(spawn_command_in_tmux_with_socket(
             "echo first; echo one",
-            "run",
+            "floaty",
             Some(&sock),
             2
         ));
         sleep(Duration::from_millis(150));
         assert!(spawn_command_in_tmux_with_socket(
             "echo second",
-            "run",
+            "floaty",
             Some(&sock),
             2
         ));
         sleep(Duration::from_millis(150));
         assert!(spawn_command_in_tmux_with_socket(
             "echo third",
-            "run",
+            "floaty",
             Some(&sock),
             2
         ));
         sleep(Duration::from_millis(150));
         assert!(spawn_command_in_tmux_with_socket(
             "echo fourth; exit 7",
-            "run",
+            "floaty",
             Some(&sock),
             2
         ));
         sleep(Duration::from_millis(250));
 
-        // Verify "runner" was completely untouched (still 1 live window).
-        let runner_out = Command::new("tmux")
+        // Verify "floaty-extra" was completely untouched (still 1 live window).
+        let extra_out = Command::new("tmux")
             .args([
                 "-L",
                 &sock,
                 "list-windows",
                 "-t",
-                "=runner",
+                "=floaty-extra",
                 "-F",
                 "#{window_id}\t#{pane_dead}",
             ])
             .output()
             .unwrap();
-        assert!(runner_out.status.success());
-        let runner_lines: Vec<&str> = std::str::from_utf8(&runner_out.stdout)
+        assert!(extra_out.status.success());
+        let extra_lines: Vec<&str> = std::str::from_utf8(&extra_out.stdout)
             .unwrap()
             .lines()
             .collect();
-        assert_eq!(runner_lines.len(), 1);
-        assert!(runner_lines[0].ends_with("\t0"));
+        assert_eq!(extra_lines.len(), 1);
+        assert!(extra_lines[0].ends_with("\t0"));
 
-        // Verify "run" kept the latest window active with its output and exit code,
-        // and pruned old dead windows down to max_dead (2).
-        let run_out = Command::new("tmux")
+        // Verify a subsequent user-created window in "floaty" does NOT inherit `remain-on-exit on`.
+        let user_win_status = Command::new("tmux")
+            .args([
+                "-L",
+                &sock,
+                "new-window",
+                "-d",
+                "-t",
+                "=floaty:",
+                "-n",
+                "user-ephemeral",
+                "/bin/sh",
+                "-c",
+                "true",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(user_win_status.success());
+        sleep(Duration::from_millis(200));
+
+        // Verify "floaty" kept "main-shell" active (background window creation), closed
+        // "user-ephemeral", preserved the latest dmenu window's output/exit code, and pruned
+        // old dead dmenu windows down to max_dead (2).
+        let floaty_out = Command::new("tmux")
             .args([
                 "-L",
                 &sock,
                 "list-windows",
                 "-t",
-                "=run",
+                "=floaty",
                 "-F",
-                "#{window_name}\t#{pane_dead}\t#{pane_dead_status}\t#{window_active}",
+                "#{window_id}\t#{window_name}\t#{pane_dead}\t#{pane_dead_status}\t#{window_active}\t#{@dmenu_run}",
             ])
             .output()
             .unwrap();
-        assert!(run_out.status.success());
-        let run_stdout = String::from_utf8_lossy(&run_out.stdout);
-        let run_lines: Vec<&str> = run_stdout.lines().collect();
+        assert!(floaty_out.status.success());
+        let floaty_stdout = String::from_utf8_lossy(&floaty_out.stdout);
+        let floaty_lines: Vec<&str> = floaty_stdout.lines().collect();
         assert!(
-            run_lines.len() <= 3,
-            "expected dead windows pruned near cap 2, got:\n{}",
-            run_stdout
+            !floaty_stdout.contains("user-ephemeral"),
+            "user window should not have inherited remain-on-exit:\n{}",
+            floaty_stdout
         );
-        let active_line = run_lines
-            .iter()
-            .find(|l| l.ends_with("\t1"))
-            .expect("expected an active window in =run");
+        // main-shell + at most 3 dead dmenu windows (2 kept + 1 that exited right after pruning)
         assert!(
-            active_line.contains("echo fourth; exit 7\t1\t7\t1"),
-            "unexpected active window line: {}",
+            floaty_lines.len() <= 4,
+            "expected dead dmenu windows pruned near cap 2, got:\n{}",
+            floaty_stdout
+        );
+        let active_line = floaty_lines
+            .iter()
+            .find(|l| l.contains("\t1\t"))
+            .expect("expected active main-shell window in =floaty");
+        assert!(
+            active_line.contains("\tmain-shell\t0\t\t1\t"),
+            "expected main-shell to remain active (background spawns), got: {}",
             active_line
         );
+        let fourth_line = floaty_lines
+            .iter()
+            .find(|l| l.contains("echo fourth; exit 7"))
+            .expect("expected fourth dmenu window in =floaty");
+        assert!(
+            fourth_line.ends_with("\t1\t7\t0\t1"),
+            "unexpected fourth window line: {}",
+            fourth_line
+        );
+        let fourth_id = fourth_line.split('\t').next().unwrap();
 
         let pane_out = Command::new("tmux")
-            .args(["-L", &sock, "capture-pane", "-t", "=run:", "-p", "-S", "-"])
+            .args([
+                "-L",
+                &sock,
+                "capture-pane",
+                "-t",
+                fourth_id,
+                "-p",
+                "-S",
+                "-",
+            ])
             .output()
             .unwrap();
         assert!(pane_out.status.success());
@@ -1573,6 +1626,35 @@ mod tests {
             captured.contains("fourth"),
             "expected command output in pane, got:\n{}",
             captured
+        );
+
+        // Also verify cold start into a brand-new session sets remain-on-exit + @dmenu_run
+        // without leaving a persistent after-new-window hook behind.
+        assert!(spawn_command_in_tmux_with_socket(
+            "echo cold; exit 5",
+            "coldstart",
+            Some(&sock),
+            2
+        ));
+        sleep(Duration::from_millis(200));
+        let cold_out = Command::new("tmux")
+            .args([
+                "-L",
+                &sock,
+                "list-windows",
+                "-t",
+                "=coldstart",
+                "-F",
+                "#{window_name}\t#{pane_dead}\t#{pane_dead_status}\t#{@dmenu_run}",
+            ])
+            .output()
+            .unwrap();
+        assert!(cold_out.status.success());
+        let cold_stdout = String::from_utf8_lossy(&cold_out.stdout);
+        assert!(
+            cold_stdout.contains("echo cold; exit 5\t1\t5\t1"),
+            "unexpected coldstart window output:\n{}",
+            cold_stdout
         );
     }
 }

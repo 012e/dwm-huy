@@ -118,10 +118,7 @@ pub fn build_immediate_commands(
 }
 
 /// Build the full list of delayed commands, including `uv run <data_dir>/<device_sound_script>` if present.
-pub fn build_delayed_commands(
-    cfg: &AutostartConfig,
-    data_dir: Option<&Path>,
-) -> Vec<Vec<String>> {
+pub fn build_delayed_commands(cfg: &AutostartConfig, data_dir: Option<&Path>) -> Vec<Vec<String>> {
     let mut cmds = cfg.delayed_cmds.clone();
     if let (Some(dir), Some(script)) = (data_dir, cfg.device_sound_script.as_deref()) {
         let script_path = dir.join(script);

@@ -10,10 +10,10 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::xinerama;
 use x11rb::protocol::xproto::{
-    Allow, AtomEnum, BackPixmap, ButtonIndex, ChangeWindowAttributesAux, ClientMessageEvent,
-    CloseDown, ConfigureNotifyEvent, ConfigureWindowAux, ConnectionExt, CreateWindowAux, EventMask,
-    GrabMode, GrabStatus, InputFocus, ModMask, PropMode, SetMode, StackMode, WindowClass,
-    CONFIGURE_NOTIFY_EVENT,
+    Allow, AtomEnum, BackPixmap, ButtonIndex, CONFIGURE_NOTIFY_EVENT, ChangeWindowAttributesAux,
+    ClientMessageEvent, CloseDown, ConfigureNotifyEvent, ConfigureWindowAux, ConnectionExt,
+    CreateWindowAux, EventMask, GrabMode, GrabStatus, InputFocus, ModMask, PropMode, SetMode,
+    StackMode, WindowClass,
 };
 use x11rb::protocol::{ErrorKind, Event};
 use x11rb::rust_connection::RustConnection;
@@ -260,8 +260,7 @@ impl X11rbBackend {
         let sh = i32::from(screen.height_in_pixels).max(1);
 
         if check_other_wm {
-            let aux = ChangeWindowAttributesAux::new()
-                .event_mask(EventMask::SUBSTRUCTURE_REDIRECT);
+            let aux = ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_REDIRECT);
             if let Ok(cookie) = conn.change_window_attributes(screen.root, &aux)
                 && cookie.check().is_err()
             {
@@ -301,16 +300,9 @@ impl X11rbBackend {
             return Err(X11Error::NoFontsLoaded);
         }
 
-        let scheme_norm = drw.scm_create(
-            &cfg.norm_colors.0,
-            &cfg.norm_colors.1,
-            &cfg.norm_colors.2,
-        )?;
-        let scheme_sel = drw.scm_create(
-            &cfg.sel_colors.0,
-            &cfg.sel_colors.1,
-            &cfg.sel_colors.2,
-        )?;
+        let scheme_norm =
+            drw.scm_create(&cfg.norm_colors.0, &cfg.norm_colors.1, &cfg.norm_colors.2)?;
+        let scheme_sel = drw.scm_create(&cfg.sel_colors.0, &cfg.sel_colors.1, &cfg.sel_colors.2)?;
 
         let wm_protocols_atom = wm_protocols_cookie
             .and_then(|c| c.reply().ok())
@@ -329,7 +321,11 @@ impl X11rbBackend {
         let (modmap_per_mod, modmap_keycodes, modmap_cached) = modmap_cookie
             .and_then(|c| c.reply().ok())
             .map_or((0, Vec::new(), false), |reply| {
-                (usize::from(reply.keycodes_per_modifier()), reply.keycodes, true)
+                (
+                    usize::from(reply.keycodes_per_modifier()),
+                    reply.keycodes,
+                    true,
+                )
             });
 
         let backend = Self {
@@ -496,7 +492,11 @@ impl X11Backend for X11rbBackend {
     }
 
     fn sync(&mut self, discard: bool) {
-        let _ = self.conn.get_input_focus().ok().and_then(|c| c.reply().ok());
+        let _ = self
+            .conn
+            .get_input_focus()
+            .ok()
+            .and_then(|c| c.reply().ok());
         self.poll_all_into_pending();
         if discard {
             self.pending_events.clear();
@@ -731,10 +731,9 @@ impl X11Backend for X11rbBackend {
 
     fn define_cursor(&mut self, win: Window, cursor: CursorKind) {
         let cur = self.cursor_id(cursor) as u32;
-        let _ = self.conn.change_window_attributes(
-            win as u32,
-            &ChangeWindowAttributesAux::new().cursor(cur),
-        );
+        let _ = self
+            .conn
+            .change_window_attributes(win as u32, &ChangeWindowAttributesAux::new().cursor(cur));
     }
 
     fn set_class_hint(&mut self, win: Window, res_name: &str, res_class: &str) {
@@ -857,11 +856,9 @@ impl X11Backend for X11rbBackend {
     }
 
     fn ungrab_key(&mut self, keycode: u32, modifiers: u32, win: Window) {
-        let _ = self.conn.ungrab_key(
-            keycode as u8,
-            win as u32,
-            ModMask::from(modifiers as u16),
-        );
+        let _ = self
+            .conn
+            .ungrab_key(keycode as u8, win as u32, ModMask::from(modifiers as u16));
     }
 
     fn ungrab_keyboard(&mut self) {
@@ -916,8 +913,7 @@ impl X11Backend for X11rbBackend {
         if keycode < self.kbd_min_keycode || idx >= self.kbd_keysyms_per_keycode {
             return 0;
         }
-        let pos = (keycode - self.kbd_min_keycode) as usize
-            * self.kbd_keysyms_per_keycode as usize
+        let pos = (keycode - self.kbd_min_keycode) as usize * self.kbd_keysyms_per_keycode as usize
             + idx as usize;
         self.kbd_keysyms.get(pos).copied().unwrap_or(0)
     }
@@ -934,9 +930,9 @@ impl X11Backend for X11rbBackend {
     }
 
     fn set_input_focus(&mut self, win: Window) {
-        let _ =
-            self.conn
-                .set_input_focus(InputFocus::POINTER_ROOT, win as u32, X11_CURRENT_TIME);
+        let _ = self
+            .conn
+            .set_input_focus(InputFocus::POINTER_ROOT, win as u32, X11_CURRENT_TIME);
     }
 
     fn query_pointer(&mut self, root: Window) -> Option<(i32, i32)> {
@@ -1142,9 +1138,9 @@ impl X11Backend for X11rbBackend {
         } else {
             PropMode::REPLACE
         };
-        let _ =
-            self.conn
-                .change_property32(mode, win as u32, prop as u32, AtomEnum::ATOM, &buf);
+        let _ = self
+            .conn
+            .change_property32(mode, win as u32, prop as u32, AtomEnum::ATOM, &buf);
     }
 
     fn change_prop_window(&mut self, win: Window, prop: Atom, append: bool, val: Window) {

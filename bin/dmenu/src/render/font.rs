@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use fontdb::{Database, Family, ID as FontId, Query, Source as FontSource, Style, Weight};
+use fontdb::{Database, Family, Query, Source as FontSource, Style, Weight, ID as FontId};
 use swash::proxy::{CharmapProxy, MetricsProxy};
 use swash::scale::image::{Content, Image as GlyphImage};
 use swash::scale::{Render, ScaleContext, Source as SwashSource, StrikeWith};
@@ -37,7 +37,10 @@ const DEFAULT_DPI: f32 = 96.0;
 /// pages rather than copying the entire file into private anonymous heap memory.
 enum FontBytes {
     #[cfg(unix)]
-    Mmap { ptr: *const u8, len: usize },
+    Mmap {
+        ptr: *const u8,
+        len: usize,
+    },
     Owned(Vec<u8>),
 }
 
@@ -131,7 +134,9 @@ impl LoadedFont {
         let key = font_ref.key;
         let charmap_proxy = CharmapProxy::from_font(&font_ref);
         let metrics_proxy = MetricsProxy::from_font(&font_ref);
-        let metrics = metrics_proxy.materialize_metrics(&font_ref, &[]).scale(px_size);
+        let metrics = metrics_proxy
+            .materialize_metrics(&font_ref, &[])
+            .scale(px_size);
         let ascent = metrics.ascent.ceil().max(1.0) as i32;
         let descent = metrics.descent.ceil().max(0.0) as i32;
         let height = (ascent + descent).max(1) as u32;
@@ -178,11 +183,7 @@ impl LoadedFont {
     fn render_glyph(&mut self, scale_ctx: &mut ScaleContext, gid: u16) -> Option<&GlyphImage> {
         if !self.glyph_cache.contains_key(&gid) {
             let fr = self.font_ref();
-            let mut scaler = scale_ctx
-                .builder(fr)
-                .size(self.px_size)
-                .hint(true)
-                .build();
+            let mut scaler = scale_ctx.builder(fr).size(self.px_size).hint(true).build();
             let renderer = Render::new(&[
                 SwashSource::ColorOutline(0),
                 SwashSource::ColorBitmap(StrikeWith::BestFit),
@@ -297,7 +298,13 @@ impl FontSpec {
 fn is_generic_family(fam: &str) -> bool {
     matches!(
         fam.to_ascii_lowercase().as_str(),
-        "" | "monospace" | "mono" | "sans" | "sans-serif" | "sans serif" | "serif" | "cursive"
+        "" | "monospace"
+            | "mono"
+            | "sans"
+            | "sans-serif"
+            | "sans serif"
+            | "serif"
+            | "cursive"
             | "fantasy"
     )
 }
@@ -1156,8 +1163,8 @@ mod tests {
 
     #[test]
     fn draw_text_spans_keeps_glyph_positions_identical_across_split_points() {
-        let mut engine = FontEngine::new(&["monospace:size=20".to_owned()])
-            .expect("should load monospace font");
+        let mut engine =
+            FontEngine::new(&["monospace:size=20".to_owned()]).expect("should load monospace font");
         let fg = RgbColor::new(0xee, 0xee, 0xee);
         let bg = RgbColor::new(0x22, 0x22, 0x22);
 
@@ -1167,9 +1174,39 @@ mod tests {
 
         // Drawing the same string split at different input/ghost boundaries with identical color
         // must produce pixel-for-pixel identical output (zero fractional-advance jitter).
-        engine.draw_text_spans(&mut c1, 0, 0, 400, 48, 5, 5, &[("f", fg), ("irefox --private", fg)], bg);
-        engine.draw_text_spans(&mut c2, 0, 0, 400, 48, 5, 5, &[("fi", fg), ("refox --private", fg)], bg);
-        engine.draw_text_spans(&mut c3, 0, 0, 400, 48, 5, 5, &[("firefox", fg), (" --private", fg)], bg);
+        engine.draw_text_spans(
+            &mut c1,
+            0,
+            0,
+            400,
+            48,
+            5,
+            5,
+            &[("f", fg), ("irefox --private", fg)],
+            bg,
+        );
+        engine.draw_text_spans(
+            &mut c2,
+            0,
+            0,
+            400,
+            48,
+            5,
+            5,
+            &[("fi", fg), ("refox --private", fg)],
+            bg,
+        );
+        engine.draw_text_spans(
+            &mut c3,
+            0,
+            0,
+            400,
+            48,
+            5,
+            5,
+            &[("firefox", fg), (" --private", fg)],
+            bg,
+        );
 
         assert_eq!(c1.pixels(), c2.pixels());
         assert_eq!(c2.pixels(), c3.pixels());

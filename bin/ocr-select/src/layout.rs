@@ -305,8 +305,8 @@ impl OcrDocument {
             if w.rect.contains_padded(px, py, 6, 4) {
                 let cx = w.rect.x + w.rect.w / 2;
                 let cy = w.rect.y + w.rect.h / 2;
-                let dist = (px - cx) as i64 * (px - cx) as i64
-                    + (py - cy) as i64 * (py - cy) as i64;
+                let dist =
+                    (px - cx) as i64 * (px - cx) as i64 + (py - cy) as i64 * (py - cy) as i64;
                 if best.is_none_or(|(_, bd)| dist < bd) {
                     best = Some((i, dist));
                 }

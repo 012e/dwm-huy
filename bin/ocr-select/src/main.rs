@@ -137,7 +137,10 @@ fn main() {
                         dict.display()
                     );
                 }
-                Ok(None) => println!("{} uses system binaries (no model download needed).", opts.ocr.model.label()),
+                Ok(None) => println!(
+                    "{} uses system binaries (no model download needed).",
+                    opts.ocr.model.label()
+                ),
                 Err(e) => {
                     eprintln!("ocr-select: {e}");
                     process::exit(1);

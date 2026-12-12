@@ -298,9 +298,7 @@ pub fn parse_window_width(raw: &str) -> CompResult<WindowWidth> {
             Die::Stderr("--width: Percentage width must be an integer between 1 and 100".to_owned())
         })?;
         if v == 0 || v > 100 {
-            return Die::stderr(
-                "--width: Percentage width must be between 1% and 100%".to_owned(),
-            );
+            return Die::stderr("--width: Percentage width must be between 1% and 100%".to_owned());
         }
         Ok(WindowWidth::Percent(v))
     } else {

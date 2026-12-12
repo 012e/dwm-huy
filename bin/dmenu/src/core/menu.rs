@@ -23,11 +23,21 @@ pub enum MenuAction {
     Redraw,
     RequestPaste(PasteSource),
     /// Normal item chosen (or raw input with Shift-Enter): record frecency, print to stdout.
-    SubmitText { text: String, exit: bool },
+    SubmitText {
+        text: String,
+        exit: bool,
+    },
     /// Launcher app chosen (Windows Start Menu / PATH app): record frecency, launch target.
-    LaunchApp { display: String, target: String, exit: bool },
+    LaunchApp {
+        display: String,
+        target: String,
+        exit: bool,
+    },
     /// Numbat result chosen: copy to clipboard.
-    CopyClipboard { text: String, exit: bool },
+    CopyClipboard {
+        text: String,
+        exit: bool,
+    },
     /// Cancelled (Escape / Ctrl-C / Ctrl-G).
     Cancel,
 }
@@ -269,11 +279,7 @@ impl MenuState {
                 } else {
                     0
                 };
-                items_to_draw.push(Item::fish_completion(
-                    entry.token,
-                    entry.description,
-                    width,
-                ));
+                items_to_draw.push(Item::fish_completion(entry.token, entry.description, width));
             }
         }
 
@@ -352,8 +358,7 @@ impl MenuState {
             (eff_langle, rangle_width)
         };
 
-        let matched_partitions =
-            self.partition_matches(items_to_draw, eff_langle, rangle_width);
+        let matched_partitions = self.partition_matches(items_to_draw, eff_langle, rangle_width);
 
         if matched_partitions.is_empty() {
             self.items.curr = 0;
@@ -597,10 +602,9 @@ impl MenuState {
                                 target,
                                 exit,
                             },
-                            ItemKind::Numbat(value) => MenuAction::CopyClipboard {
-                                text: value,
-                                exit,
-                            },
+                            ItemKind::Numbat(value) => {
+                                MenuAction::CopyClipboard { text: value, exit }
+                            }
                             ItemKind::NumbatLoading => MenuAction::None,
                             // Fish-style: Tab inserts completion, Enter runs current input as-is.
                             ItemKind::FishCompletion { .. } => MenuAction::SubmitText {

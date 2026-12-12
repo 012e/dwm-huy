@@ -88,11 +88,7 @@ impl Fnt {
     fn render_glyph(&mut self, scale_ctx: &mut ScaleContext, gid: u16) -> Option<&GlyphImage> {
         if !self.glyph_cache.contains_key(&gid) {
             let fr = self.font_ref();
-            let mut scaler = scale_ctx
-                .builder(fr)
-                .size(self.px_size)
-                .hint(true)
-                .build();
+            let mut scaler = scale_ctx.builder(fr).size(self.px_size).hint(true).build();
             let renderer = Render::new(&[
                 SwashSource::ColorOutline(0),
                 SwashSource::ColorBitmap(StrikeWith::BestFit),
@@ -137,10 +133,8 @@ impl VisualFormat {
             if d.depth == depth {
                 for v in &d.visuals {
                     if v.visual_id == screen.root_visual {
-                        is_true_color = matches!(
-                            v.class,
-                            VisualClass::TRUE_COLOR | VisualClass::DIRECT_COLOR
-                        );
+                        is_true_color =
+                            matches!(v.class, VisualClass::TRUE_COLOR | VisualClass::DIRECT_COLOR);
                         red_mask = v.red_mask;
                         green_mask = v.green_mask;
                         blue_mask = v.blue_mask;
@@ -539,7 +533,13 @@ fn find_font_direct(parsed: &ParsedFontSpec<'_>) -> Option<(PathBuf, u32, Arc<Ve
     let mut candidates = Vec::new();
     for dir in font_search_dirs() {
         candidates.clear();
-        collect_font_candidates(&dir, norm_bytes, parsed.weight, parsed.style, &mut candidates);
+        collect_font_candidates(
+            &dir,
+            norm_bytes,
+            parsed.weight,
+            parsed.style,
+            &mut candidates,
+        );
         if candidates.is_empty() {
             continue;
         }
@@ -595,7 +595,10 @@ fn fc_match_query(pattern: &str) -> Option<(String, PathBuf, u32)> {
     let mut parts = line.split('\t');
     let families = parts.next()?.to_string();
     let file = parts.next()?;
-    let index = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let index = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
     if file.is_empty() {
         return None;
     }
@@ -638,10 +641,7 @@ impl FallbackBuckets {
         let mut other_styled = Vec::new();
 
         for face in db.faces() {
-            let fam = face
-                .families
-                .first()
-                .map_or("", |(name, _)| name.as_str());
+            let fam = face.families.first().map_or("", |(name, _)| name.as_str());
             let is_regular = face.weight == Weight::NORMAL && face.style == Style::Normal;
             if matches!(
                 fam,
@@ -826,7 +826,9 @@ impl Drw {
         let key = font_ref.key;
         let charmap_proxy = CharmapProxy::from_font(&font_ref);
         let metrics_proxy = MetricsProxy::from_font(&font_ref);
-        let metrics = metrics_proxy.materialize_metrics(&font_ref, &[]).scale(px_size);
+        let metrics = metrics_proxy
+            .materialize_metrics(&font_ref, &[])
+            .scale(px_size);
         let ascent = metrics.ascent.ceil().max(1.0) as i32;
         let descent = metrics.descent.ceil().max(0.0) as i32;
         let h = (ascent + descent).max(1);
@@ -1039,12 +1041,7 @@ impl Drw {
     }
 
     /// Allocate a 3-color scheme `(fg, bg, border)`.
-    pub fn scm_create(
-        &self,
-        fg: &str,
-        bg: &str,
-        border: &str,
-    ) -> Result<ColorScheme, X11Error> {
+    pub fn scm_create(&self, fg: &str, bg: &str, border: &str) -> Result<ColorScheme, X11Error> {
         let (c_fg, p_fg) = self.clr_create(fg)?;
         let (c_bg, p_bg) = self.clr_create(bg)?;
         let (c_bd, p_bd) = self.clr_create(border)?;
@@ -1084,7 +1081,9 @@ impl Drw {
                 width: w.max(0) as u16,
                 height: h.max(0) as u16,
             };
-            let _ = self.conn.poly_fill_rectangle(self.drawable, self.gc, &[rect]);
+            let _ = self
+                .conn
+                .poly_fill_rectangle(self.drawable, self.gc, &[rect]);
         } else {
             let rect = Rectangle {
                 x: x as i16,
@@ -1132,9 +1131,9 @@ impl Drw {
                 2 => PolyShape::CONVEX,
                 _ => PolyShape::NONCONVEX,
             };
-            let _ = self
-                .conn
-                .fill_poly(self.drawable, self.gc, poly_shape, CoordMode::ORIGIN, &xpts);
+            let _ =
+                self.conn
+                    .fill_poly(self.drawable, self.gc, poly_shape, CoordMode::ORIGIN, &xpts);
         } else {
             let _ = self
                 .conn
@@ -1157,11 +1156,7 @@ impl Drw {
             total += adv;
             pos += step;
         }
-        if total > 0.0 {
-            total.round() as u32
-        } else {
-            0
-        }
+        if total > 0.0 { total.round() as u32 } else { 0 }
     }
 
     fn char_exists(font: &mut Fnt, cp: u32) -> bool {
@@ -1433,10 +1428,9 @@ impl Drw {
             if canvas.is_none() {
                 // Fill the full background rectangle via a tiny X11 PolyFillRectangle request,
                 // then upload only the glyph-touched sub-rectangle via PutImage.
-                let _ = self.conn.change_gc(
-                    self.gc,
-                    &ChangeGCAux::new().foreground(bg_clr.pixel as u32),
-                );
+                let _ = self
+                    .conn
+                    .change_gc(self.gc, &ChangeGCAux::new().foreground(bg_clr.pixel as u32));
                 let _ = self.conn.poly_fill_rectangle(
                     self.drawable,
                     self.gc,
@@ -1571,9 +1565,7 @@ impl Drw {
             }
 
             if utf8_str_len > 0 {
-                if render
-                    && let (Some(s), Some(uf)) = (scm, self.fonts.get_mut(used_font_idx))
-                {
+                if render && let (Some(s), Some(uf)) = (scm, self.fonts.get_mut(used_font_idx)) {
                     let ty = y + (h as i32 - uf.h) / 2 + uf.ascent;
                     let fg = if invert { s.bg } else { s.fg };
                     let target_canvas = owned_canvas.as_mut().or(canvas.as_deref_mut());

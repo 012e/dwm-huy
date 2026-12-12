@@ -615,13 +615,7 @@ impl OverlayCanvas {
         let btn_h = (th + pad_y * 2).max(32);
 
         let color_label = format!("Arrow {thickness}px");
-        let labels = [
-            color_label.as_str(),
-            "Undo",
-            "Reselect",
-            "Save",
-            "Copy",
-        ];
+        let labels = [color_label.as_str(), "Undo", "Reselect", "Save", "Copy"];
 
         let mut widths = [0i32; 5];
         for (i, label) in labels.iter().enumerate() {

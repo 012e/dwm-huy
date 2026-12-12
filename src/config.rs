@@ -6,8 +6,8 @@
 use crate::autostart::AutostartConfig;
 use crate::types::{Action, ButtonBind, ClickTarget, KeyBind, LayoutKind, Rule, Scratchpad};
 use crate::util::float_to_nonneg_int;
-use crate::x11::consts::*;
 use crate::x11::KeySym;
+use crate::x11::consts::*;
 
 pub const BORDER_PX: i32 = 1;
 pub const SNAP: i32 = 32;
@@ -36,6 +36,7 @@ pub const SEL_COLORS: (&str, &str, &str) = (COL_GRAY4, COL_CYAN, COL_BORDER);
 
 pub const FILE_MANAGER: &str = "thunar";
 pub const KSNIP: &str = "ksnip";
+pub const FLOATY_TMUX_SESSION: &str = "floaty";
 
 pub const STICKY_ICON: &[(i32, i32)] = &[(0, 0), (4, 0), (4, 8), (2, 6), (0, 8), (0, 0)];
 pub const STICKY_ICON_BB: (i32, i32) = (4, 8);
@@ -189,6 +190,8 @@ impl Config {
             "-m".to_string(),
             mon_num.to_string(),
             "--run".to_string(),
+            "--tmux-session".to_string(),
+            FLOATY_TMUX_SESSION.to_string(),
             "-fn".to_string(),
             self.dmenufont.clone(),
             "-nb".to_string(),
@@ -215,11 +218,11 @@ impl Default for Config {
             },
             Scratchpad {
                 name: "ghostty".to_string(),
-                cmd: svec(&[
-                    "ghostty",
-                    "--initial-command=tmux new -A -s floaty",
-                    "--x11-instance-name=floatyghostty",
-                ]),
+                cmd: vec![
+                    "ghostty".to_string(),
+                    format!("--initial-command=tmux new -A -s {FLOATY_TMUX_SESSION}"),
+                    "--x11-instance-name=floatyghostty".to_string(),
+                ],
             },
             Scratchpad {
                 name: KSNIP.to_string(),

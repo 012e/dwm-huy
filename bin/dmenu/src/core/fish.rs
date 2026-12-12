@@ -100,7 +100,9 @@ impl FishHistory {
         let mut best: Option<(String, u64, bool)> = None;
 
         // 1. Check dmenu's own frecency database first.
-        if let Some((suffix, ts, exact_case)) = frecency.most_recent_prefix_match(prefix, case_sensitive) {
+        if let Some((suffix, ts, exact_case)) =
+            frecency.most_recent_prefix_match(prefix, case_sensitive)
+        {
             best = Some((suffix, ts, exact_case));
         }
 
@@ -271,8 +273,7 @@ pub fn strip_prefix_matched<'a>(
 
     // Fast path for ASCII prefix matching
     if prefix.is_ascii() && candidate.is_ascii() {
-        if candidate.len() > prefix.len()
-            && candidate[..prefix.len()].eq_ignore_ascii_case(prefix)
+        if candidate.len() > prefix.len() && candidate[..prefix.len()].eq_ignore_ascii_case(prefix)
         {
             return Some((&candidate[prefix.len()..], false));
         }
@@ -1075,10 +1076,7 @@ mod tests {
             apply_shell_completion("git che", "checkout"),
             "git checkout "
         );
-        assert_eq!(
-            apply_shell_completion("git ", "status"),
-            "git status "
-        );
+        assert_eq!(apply_shell_completion("git ", "status"), "git status ");
         assert_eq!(
             apply_shell_completion("cd ~/dot", "~/dotfiles/"),
             "cd ~/dotfiles/"

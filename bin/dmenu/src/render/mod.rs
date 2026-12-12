@@ -32,7 +32,8 @@ impl Canvas {
         }
         self.w = w;
         self.h = h;
-        self.pixels.resize((w as usize).saturating_mul(h as usize), 0);
+        self.pixels
+            .resize((w as usize).saturating_mul(h as usize), 0);
     }
 
     #[inline]

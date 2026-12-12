@@ -36,7 +36,11 @@ fn utf8_valid_boundary_codepoints() {
         ("4-byte max", &[0xF4, 0x8F, 0xBF, 0xBF], 0x10FFFF, 4),
     ];
     for &(label, bytes, cp, len) in cases {
-        assert_eq!(util::utf8_decode(bytes, 0), (cp, len, false), "case {label}");
+        assert_eq!(
+            util::utf8_decode(bytes, 0),
+            (cp, len, false),
+            "case {label}"
+        );
     }
 }
 
@@ -117,7 +121,8 @@ fn float_to_nonneg_int_edge_cases() {
 fn autostart_resolution_and_executable_check() {
     assert_eq!(util::resolve_autostart_dir(None, None, |_| true), None);
     assert_eq!(
-        util::resolve_autostart_dir(Some("/home/u"), Some("/data"), |p| p == Path::new("/data/dwm")),
+        util::resolve_autostart_dir(Some("/home/u"), Some("/data"), |p| p
+            == Path::new("/data/dwm")),
         Some(PathBuf::from("/data/dwm"))
     );
     assert_eq!(
@@ -172,6 +177,12 @@ fn config_default_parity() {
     assert_eq!(dmenu[1], "-m");
     assert_eq!(dmenu[2], "2");
     assert!(dmenu.iter().any(|a| a == "--run"));
+    assert!(
+        dmenu
+            .windows(2)
+            .any(|w| w[0] == "--tmux-session" && w[1] == config::FLOATY_TMUX_SESSION),
+        "dmenu_cmd should target the floaty scratchpad tmux session: {dmenu:?}"
+    );
 
     let mod_p = cfg
         .keys
@@ -179,7 +190,10 @@ fn config_default_parity() {
         .find(|k| k.modifier == cfg.modkey && k.keysym == dwm::x11::consts::XK_P)
         .expect("Mod+p keybind should exist");
     assert!(
-        matches!(mod_p.action, dwm::types::Action::Spawn { is_dmenu: true, .. }),
+        matches!(
+            mod_p.action,
+            dwm::types::Action::Spawn { is_dmenu: true, .. }
+        ),
         "Mod+p should launch dmenu by default"
     );
 
@@ -229,8 +243,20 @@ fn size_hints_parsing_and_application() {
     inc_client.minw = 14;
     inc_client.minh = 24;
 
-    let (chg, _, _, cw, ch) =
-        pure::apply_size_hints_pure(&inc_client, &test_mon, 1920, 1080, 20, true, true, 0, 20, 503, 503, false);
+    let (chg, _, _, cw, ch) = pure::apply_size_hints_pure(
+        &inc_client,
+        &test_mon,
+        1920,
+        1080,
+        20,
+        true,
+        true,
+        0,
+        20,
+        503,
+        503,
+        false,
+    );
     assert!(chg);
     assert_eq!((cw, ch), (494, 484));
 
@@ -238,8 +264,20 @@ fn size_hints_parsing_and_application() {
     let mut same_client = inc_client.clone();
     same_client.w = 494;
     same_client.h = 484;
-    let (chg2, _, _, cw2, ch2) =
-        pure::apply_size_hints_pure(&same_client, &test_mon, 1920, 1080, 20, true, true, 0, 20, 494, 484, false);
+    let (chg2, _, _, cw2, ch2) = pure::apply_size_hints_pure(
+        &same_client,
+        &test_mon,
+        1920,
+        1080,
+        20,
+        true,
+        true,
+        0,
+        20,
+        494,
+        484,
+        false,
+    );
     assert_eq!((chg2, cw2, ch2), (false, 494, 484));
 
     // 3. Truncated modulo below basew and negative maxw/maxh ignored
@@ -254,8 +292,9 @@ fn size_hints_parsing_and_application() {
     sub_base.inch = 10;
     sub_base.maxw = -5;
     sub_base.maxh = -5;
-    let (_, _, _, sbw, sbh) =
-        pure::apply_size_hints_pure(&sub_base, &test_mon, 1920, 1080, 20, true, true, 0, 20, 33, 33, false);
+    let (_, _, _, sbw, sbh) = pure::apply_size_hints_pure(
+        &sub_base, &test_mon, 1920, 1080, 20, true, true, 0, 20, 33, 33, false,
+    );
     assert_eq!((sbw, sbh), (40, 40));
 
     // 4. Aspect ratio clamping
@@ -271,16 +310,19 @@ fn size_hints_parsing_and_application() {
     aspect_c.minh = 50;
     aspect_c.maxw = 800;
     aspect_c.maxh = 600;
-    let (_, _, _, aw, ah) =
-        pure::apply_size_hints_pure(&aspect_c, &test_mon, 1920, 1080, 20, true, true, 10, 30, 600, 100, false);
+    let (_, _, _, aw, ah) = pure::apply_size_hints_pure(
+        &aspect_c, &test_mon, 1920, 1080, 20, true, true, 10, 30, 600, 100, false,
+    );
     assert_eq!((aw, ah), (200, 100));
-    let (_, _, _, aw2, ah2) =
-        pure::apply_size_hints_pure(&aspect_c, &test_mon, 1920, 1080, 20, true, true, 10, 30, 100, 500, false);
+    let (_, _, _, aw2, ah2) = pure::apply_size_hints_pure(
+        &aspect_c, &test_mon, 1920, 1080, 20, true, true, 10, 30, 100, 500, false,
+    );
     assert_eq!((aw2, ah2), (100, 100));
 
     // 5. Max clamping & bh floor & tiny aspect ratio stays positive
-    let (_, _, _, mw, mh) =
-        pure::apply_size_hints_pure(&aspect_c, &test_mon, 1920, 1080, 20, true, true, 10, 30, 1000, 1000, false);
+    let (_, _, _, mw, mh) = pure::apply_size_hints_pure(
+        &aspect_c, &test_mon, 1920, 1080, 20, true, true, 10, 30, 1000, 1000, false,
+    );
     assert_eq!((mw, mh), (800, 600));
 
     let mut bare = Client::new(4);
@@ -288,8 +330,9 @@ fn size_hints_parsing_and_application() {
     bare.w = 100;
     bare.h = 100;
     bare.bw = 1;
-    let (_, _, _, fw, fh) =
-        pure::apply_size_hints_pure(&bare, &test_mon, 1920, 1080, 24, false, true, 0, 20, 0, -10, false);
+    let (_, _, _, fw, fh) = pure::apply_size_hints_pure(
+        &bare, &test_mon, 1920, 1080, 24, false, true, 0, 20, 0, -10, false,
+    );
     assert_eq!((fw, fh), (24, 24));
 
     let mut tiny_aspect = Client::new(6);
@@ -299,8 +342,20 @@ fn size_hints_parsing_and_application() {
     tiny_aspect.bw = 1;
     tiny_aspect.mina = 0.0001;
     tiny_aspect.maxa = 0.0001;
-    let (_, _, _, taw, tah) =
-        pure::apply_size_hints_pure(&tiny_aspect, &test_mon, 1920, 1080, 20, true, true, 0, 20, 50, 50, false);
+    let (_, _, _, taw, tah) = pure::apply_size_hints_pure(
+        &tiny_aspect,
+        &test_mon,
+        1920,
+        1080,
+        20,
+        true,
+        true,
+        0,
+        20,
+        50,
+        50,
+        false,
+    );
     assert!(taw >= 1 && tah >= 1);
 
     // 6. Edge clamping: interact vs non-interact with floatborderpx
@@ -312,17 +367,21 @@ fn size_hints_parsing_and_application() {
     float_c.isfloating = true;
     float_c.hasfloatbw = true;
     float_c.floatborderpx = 5;
-    let (_, cx_off, cy_off, _, _) =
-        pure::apply_size_hints_pure(&float_c, &test_mon, 1920, 1080, 20, true, true, 2000, 1200, 200, 100, false);
+    let (_, cx_off, cy_off, _, _) = pure::apply_size_hints_pure(
+        &float_c, &test_mon, 1920, 1080, 20, true, true, 2000, 1200, 200, 100, false,
+    );
     assert_eq!((cx_off, cy_off), (1920 - 210, 1080 - 110));
-    let (_, cx_neg, cy_neg, _, _) =
-        pure::apply_size_hints_pure(&float_c, &test_mon, 1920, 1080, 20, true, true, -500, -500, 200, 100, false);
+    let (_, cx_neg, cy_neg, _, _) = pure::apply_size_hints_pure(
+        &float_c, &test_mon, 1920, 1080, 20, true, true, -500, -500, 200, 100, false,
+    );
     assert_eq!((cx_neg, cy_neg), (0, 20));
-    let (_, ix_off, iy_off, _, _) =
-        pure::apply_size_hints_pure(&float_c, &test_mon, 1920, 1080, 20, true, true, 2000, 1200, 200, 100, true);
+    let (_, ix_off, iy_off, _, _) = pure::apply_size_hints_pure(
+        &float_c, &test_mon, 1920, 1080, 20, true, true, 2000, 1200, 200, 100, true,
+    );
     assert_eq!((ix_off, iy_off), (1920 - 210, 1080 - 110));
-    let (_, ix_neg, iy_neg, _, _) =
-        pure::apply_size_hints_pure(&float_c, &test_mon, 1920, 1080, 20, true, true, -500, -500, 200, 100, true);
+    let (_, ix_neg, iy_neg, _, _) = pure::apply_size_hints_pure(
+        &float_c, &test_mon, 1920, 1080, 20, true, true, -500, -500, 200, 100, true,
+    );
     assert_eq!((ix_neg, iy_neg), (0, 0));
 
     // 7. apply_normal_hints parsing
@@ -370,21 +429,49 @@ fn tile_geometries_invariants_and_spot_checks() {
     let geoms = pure::compute_tile_geoms(0, 20, 1920, 1060, 1, 0.55, &[1, 1, 1]);
     assert_eq!(
         geoms,
-        vec![(0, 20, 1054, 1058), (1056, 20, 862, 528), (1056, 550, 862, 528)]
+        vec![
+            (0, 20, 1054, 1058),
+            (1056, 20, 862, 528),
+            (1056, 550, 862, 528)
+        ]
     );
 }
 
 #[test]
 fn noborder_monocle_label_and_polygon_scaling() {
-    assert_eq!(pure::compute_no_border(true, LayoutKind::Tile, false, false, 100, 100, 1), (102, 102, 0));
-    assert_eq!(pure::compute_no_border(false, LayoutKind::Tile, false, false, 100, 100, 1), (100, 100, 1));
-    assert_eq!(pure::compute_no_border(false, LayoutKind::Monocle, false, false, 100, 100, 1), (102, 102, 0));
-    assert_eq!(pure::compute_no_border(true, LayoutKind::Tile, false, true, 100, 100, 1), (100, 100, 1));
-    assert_eq!(pure::compute_no_border(true, LayoutKind::Monocle, true, false, 100, 100, 0), (100, 100, 0));
-    assert_eq!(pure::compute_no_border(true, LayoutKind::Floating, false, false, 100, 100, 1), (100, 100, 1));
+    assert_eq!(
+        pure::compute_no_border(true, LayoutKind::Tile, false, false, 100, 100, 1),
+        (102, 102, 0)
+    );
+    assert_eq!(
+        pure::compute_no_border(false, LayoutKind::Tile, false, false, 100, 100, 1),
+        (100, 100, 1)
+    );
+    assert_eq!(
+        pure::compute_no_border(false, LayoutKind::Monocle, false, false, 100, 100, 1),
+        (102, 102, 0)
+    );
+    assert_eq!(
+        pure::compute_no_border(true, LayoutKind::Tile, false, true, 100, 100, 1),
+        (100, 100, 1)
+    );
+    assert_eq!(
+        pure::compute_no_border(true, LayoutKind::Monocle, true, false, 100, 100, 0),
+        (100, 100, 0)
+    );
+    assert_eq!(
+        pure::compute_no_border(true, LayoutKind::Floating, false, false, 100, 100, 1),
+        (100, 100, 1)
+    );
 
-    assert_eq!(pure::compute_monocle_label(&[10, 20, 30], Some(20)), "[M] [2/3]");
-    assert_eq!(pure::compute_monocle_label(&[10, 20], Some(99)), "[M] [1/2]");
+    assert_eq!(
+        pure::compute_monocle_label(&[10, 20, 30], Some(20)),
+        "[M] [2/3]"
+    );
+    assert_eq!(
+        pure::compute_monocle_label(&[10, 20], Some(99)),
+        "[M] [1/2]"
+    );
     assert_eq!(pure::compute_monocle_label(&[], None), "[M] [0/0]");
 
     let scaled = pure::scale_polygon(10, 20, 4, 8, 8, 16, true, config::STICKY_ICON);
@@ -404,22 +491,51 @@ fn noborder_monocle_label_and_polygon_scaling() {
 fn rules_matching_all_cases() {
     let cfg = Config::default();
 
-    let r_ff = pure::apply_rules_pure(&cfg.rules, "firefox", "Navigator", "Mozilla", 2, cfg.tag_mask(), cfg.sp_tag_mask());
+    let r_ff = pure::apply_rules_pure(
+        &cfg.rules,
+        "firefox",
+        "Navigator",
+        "Mozilla",
+        2,
+        cfg.tag_mask(),
+        cfg.sp_tag_mask(),
+    );
     assert_eq!(r_ff.tags, 1);
     assert!(r_ff.has_rule_tags);
     assert!(!r_ff.is_floating);
     assert_eq!(r_ff.float_border_px, Some(3));
     assert_eq!(r_ff.float_x, None);
 
-    let r_floaty = pure::apply_rules_pure(&cfg.rules, "ghostty", "floatyghostty", "tmux", 1, cfg.tag_mask(), cfg.sp_tag_mask());
+    let r_floaty = pure::apply_rules_pure(
+        &cfg.rules,
+        "ghostty",
+        "floatyghostty",
+        "tmux",
+        1,
+        cfg.tag_mask(),
+        cfg.sp_tag_mask(),
+    );
     assert_eq!(r_floaty.tags, cfg.sp_tag(1));
     assert!(r_floaty.is_floating);
     assert_eq!(
-        (r_floaty.float_x, r_floaty.float_y, r_floaty.float_w, r_floaty.float_h),
+        (
+            r_floaty.float_x,
+            r_floaty.float_y,
+            r_floaty.float_w,
+            r_floaty.float_h
+        ),
         (Some(192), Some(108), Some(1536), Some(864))
     );
 
-    let r_thunar = pure::apply_rules_pure(&cfg.rules, "Thunar", "thunar", "Files", 2, cfg.tag_mask(), cfg.sp_tag_mask());
+    let r_thunar = pure::apply_rules_pure(
+        &cfg.rules,
+        "Thunar",
+        "thunar",
+        "Files",
+        2,
+        cfg.tag_mask(),
+        cfg.sp_tag_mask(),
+    );
     assert_eq!(r_thunar.tags, cfg.sp_tag(0));
     assert!(r_thunar.is_floating);
 
@@ -448,7 +564,15 @@ fn rules_matching_all_cases() {
         float_h: -1,
         float_border_px: -1,
     }];
-    let r_empty = pure::apply_rules_pure(&custom_rule, "AnyClass", "inst", "title", 1, cfg.tag_mask(), cfg.sp_tag_mask());
+    let r_empty = pure::apply_rules_pure(
+        &custom_rule,
+        "AnyClass",
+        "inst",
+        "title",
+        1,
+        cfg.tag_mask(),
+        cfg.sp_tag_mask(),
+    );
     assert_eq!(r_empty.tags, 4);
     assert!(r_empty.is_floating);
     assert_eq!(r_empty.target_mon_num, Some(2));
@@ -488,9 +612,18 @@ fn focus_stack_monitors_systray_and_pertag() {
     assert_eq!(pure::compute_systray_width(&[], 2, true), 1);
     assert_eq!(pure::compute_systray_width(&[20, 20], 2, true), 46);
 
-    assert_eq!(pure::compute_bar_pos(0, 1080, 20, true, true), (20, 1060, 0));
-    assert_eq!(pure::compute_bar_pos(0, 1080, 20, true, false), (0, 1060, 1060));
-    assert_eq!(pure::compute_bar_pos(0, 1080, 20, false, true), (0, 1080, -20));
+    assert_eq!(
+        pure::compute_bar_pos(0, 1080, 20, true, true),
+        (20, 1060, 0)
+    );
+    assert_eq!(
+        pure::compute_bar_pos(0, 1080, 20, true, false),
+        (0, 1060, 1060)
+    );
+    assert_eq!(
+        pure::compute_bar_pos(0, 1080, 20, false, true),
+        (0, 1080, -20)
+    );
 
     let cfg = Config::default();
     let pt0 = create_mon(0, 0, &cfg).pertag;
@@ -521,14 +654,32 @@ fn focus_stack_monitors_systray_and_pertag() {
     assert_eq!(pure::intersect(0, 0, 10, 10, 20, 20, 10, 10), 0);
 
     let rects = [
-        RawRect { x: 0, y: 0, w: 1920, h: 1080 },
-        RawRect { x: 0, y: 0, w: 1920, h: 1080 },
-        RawRect { x: 1920, y: 0, w: 1920, h: 1080 },
+        RawRect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        },
+        RawRect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        },
+        RawRect {
+            x: 1920,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        },
     ];
     assert_eq!(pure::unique_rects(&rects).len(), 2);
 
     assert_eq!(pure::compute_numlock_mask(0, 2, &[0, 0, 0, 0]), 0);
-    assert_eq!(pure::compute_numlock_mask(77, 1, &[0, 0, 0, 0, 77, 0, 0, 0]), MOD2_MASK);
+    assert_eq!(
+        pure::compute_numlock_mask(77, 1, &[0, 0, 0, 0, 77, 0, 0, 0]),
+        MOD2_MASK
+    );
     assert_eq!(
         pure::compute_numlock_mask(77, 2, &[0, 0, 0, 0, 0, 0, 0, 0, 12, 77, 0, 0, 0, 0, 0, 0]),
         MOD2_MASK

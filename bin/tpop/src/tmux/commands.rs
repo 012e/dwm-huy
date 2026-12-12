@@ -63,7 +63,8 @@ pub fn move_window(
 	window_index: String,
 	dest_session: String,
 ) -> Result<(), io::Error> {
-	let src = format!("{src_session}:{window_index}");
+	let src = format!("={src_session}:{window_index}");
+	let dest = format!("={dest_session}:");
 	Command::new("tmux")
 		.stdout(Stdio::null())
 		.stderr(Stdio::null())
@@ -71,7 +72,7 @@ pub fn move_window(
 		.arg("-s")
 		.arg(src)
 		.arg("-t")
-		.arg(dest_session)
+		.arg(dest)
 		.status()?;
 	Ok(())
 }

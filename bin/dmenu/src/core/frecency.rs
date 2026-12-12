@@ -115,10 +115,7 @@ impl FrecencyDb {
         if !self.enabled {
             return 0;
         }
-        self.entries
-            .get(item)
-            .map(|e| e.last_accessed)
-            .unwrap_or(0)
+        self.entries.get(item).map(|e| e.last_accessed).unwrap_or(0)
     }
 
     /// Find the most recently accessed entry that strictly extends `prefix`,

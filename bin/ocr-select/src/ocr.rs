@@ -366,8 +366,7 @@ fn download_file(url: &str, dest: &Path) -> Result<(), String> {
         let stderr = String::from_utf8_lossy(&status.stderr);
         return Err(format!("download failed for {url}: {}", stderr.trim()));
     }
-    fs::rename(&tmp, dest)
-        .map_err(|e| format!("failed to finalize {}: {e}", dest.display()))?;
+    fs::rename(&tmp, dest).map_err(|e| format!("failed to finalize {}: {e}", dest.display()))?;
     Ok(())
 }
 
@@ -444,8 +443,9 @@ impl OcrEngine {
             .map_err(|_| "OCR engine mutex poisoned".to_string())?;
 
         if guard.is_none() {
-            let (det, rec, dict) = ensure_model_files(self.cfg.model, self.cfg.model_dir.as_deref())?
-                .ok_or_else(|| "missing ONNX model spec".to_string())?;
+            let (det, rec, dict) =
+                ensure_model_files(self.cfg.model, self.cfg.model_dir.as_deref())?
+                    .ok_or_else(|| "missing ONNX model spec".to_string())?;
 
             // Official PP-OCRv6 DBNet++ thresholds (matches oar-ocr's pp_ocrv6_detection_config).
             let det_cfg = TextDetectionConfig {
@@ -503,7 +503,12 @@ fn bbox_to_rect(bbox: &BoundingBox, offset_x: i32, offset_y: i32, scale: usize) 
     let y0 = (bbox.y_min() / s).floor() as i32;
     let x1 = (bbox.x_max() / s).ceil() as i32;
     let y1 = (bbox.y_max() / s).ceil() as i32;
-    Rect::new(offset_x + x0, offset_y + y0, (x1 - x0).max(1), (y1 - y0).max(1))
+    Rect::new(
+        offset_x + x0,
+        offset_y + y0,
+        (x1 - x0).max(1),
+        (y1 - y0).max(1),
+    )
 }
 
 /// Convert a neural OCR [`TextRegion`] into space-delimited [`WordBox`]es using exact CTC
@@ -592,11 +597,7 @@ pub fn bgra_to_rgb_image(
 
     let pixel_rgb = |x: usize, y: usize| -> (u16, u16, u16) {
         let idx = (y * frame_w + x) * 4;
-        (
-            bgra[idx + 2] as u16,
-            bgra[idx + 1] as u16,
-            bgra[idx] as u16,
-        )
+        (bgra[idx + 2] as u16, bgra[idx + 1] as u16, bgra[idx] as u16)
     };
 
     if scale == 1 {

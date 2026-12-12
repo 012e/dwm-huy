@@ -216,10 +216,7 @@ mod tests {
 
         let items = ["alacritty", "nvim", "ghostty", "firefox", "rofi"];
         let res = rank(&mut matcher, &items, "", true, &db, now);
-        assert_eq!(
-            res,
-            vec!["firefox", "ghostty", "nvim", "alacritty", "rofi"]
-        );
+        assert_eq!(res, vec!["firefox", "ghostty", "nvim", "alacritty", "rofi"]);
     }
 
     #[test]

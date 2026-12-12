@@ -42,8 +42,14 @@ fn startup_registers_ewmh_systray_bars_and_keys() {
     let root = wm.x11.root;
     let root_w = &wm.x11.windows[&root];
 
-    assert_eq!(root_w.window_props[&wm.netatoms.wm_check], vec![wm.wmcheckwin]);
-    assert_eq!(wm.x11.windows[&wm.wmcheckwin].text_props[&wm.netatoms.wm_name], "dwm");
+    assert_eq!(
+        root_w.window_props[&wm.netatoms.wm_check],
+        vec![wm.wmcheckwin]
+    );
+    assert_eq!(
+        wm.x11.windows[&wm.wmcheckwin].text_props[&wm.netatoms.wm_name],
+        "dwm"
+    );
     assert!(root_w.atom_props[&wm.netatoms.supported].contains(&wm.netatoms.wm_fullscreen));
     assert!(root_w.atom_props[&wm.netatoms.supported].contains(&wm.netatoms.system_tray));
     assert_eq!(wm.stext, format!("dwm-{}", util::VERSION));
@@ -51,7 +57,10 @@ fn startup_registers_ewmh_systray_bars_and_keys() {
     let tray_win = wm.systray_win.expect("systray created");
     assert_eq!(wm.x11.selections[&wm.netatoms.system_tray], tray_win);
     assert!(wm.x11.sent_messages.iter().any(|m| {
-        m.win == root && m.msg_type == wm.xatoms.manager && m.data[1] == wm.netatoms.system_tray && m.data[2] == tray_win
+        m.win == root
+            && m.msg_type == wm.xatoms.manager
+            && m.data[1] == wm.netatoms.system_tray
+            && m.data[2] == tray_win
     }));
 
     assert_eq!(wm.mons.len(), 1);
@@ -257,14 +266,24 @@ fn tags_pertag_sticky_bar_and_fullscreen() {
     wm.run_action(Action::View(1 << 0), None);
     assert!((wm.mons[0].mfact - tag0_mfact).abs() < 1e-9);
     assert!(wm.x11.windows[&w1].x >= 0);
-    assert!(wm.x11.draw_ops.iter().any(|op| matches!(op, DrawOp::Polygon { filled: false, .. })));
+    assert!(
+        wm.x11
+            .draw_ops
+            .iter()
+            .any(|op| matches!(op, DrawOp::Polygon { filled: false, .. }))
+    );
 
     // View(0) swaps back to tag 1; sticky polygon is now filled because tag matches
     wm.x11.draw_ops.clear();
     wm.run_action(Action::View(0), None);
     assert_eq!(wm.mons[0].cur_tagset(), 1 << 1);
     wm.focus(Some(w1));
-    assert!(wm.x11.draw_ops.iter().any(|op| matches!(op, DrawOp::Polygon { filled: true, .. })));
+    assert!(
+        wm.x11
+            .draw_ops
+            .iter()
+            .any(|op| matches!(op, DrawOp::Polygon { filled: true, .. }))
+    );
 
     // ToggleView & ToggleTag & Tag
     wm.run_action(Action::ToggleView(1 << 0), None);
@@ -324,8 +343,18 @@ fn tags_pertag_sticky_bar_and_fullscreen() {
 fn multi_monitor_xinerama_sendmon_focusmon_and_hot_unplug() {
     let mut backend = MockBackend::new(3840, 1080);
     backend.xinerama_screens = Some(vec![
-        RawRect { x: 0, y: 0, w: 1920, h: 1080 },
-        RawRect { x: 1920, y: 0, w: 1920, h: 1080 },
+        RawRect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        },
+        RawRect {
+            x: 1920,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        },
     ]);
     backend.pointer_pos = Some((100, 100));
 
@@ -381,7 +410,12 @@ fn multi_monitor_xinerama_sendmon_focusmon_and_hot_unplug() {
 
     // Hot-unplug monitor 1 -> clients migrate to monitor 0, old barwin destroyed
     let old_bar1 = wm.mons[1].barwin;
-    wm.x11.xinerama_screens = Some(vec![RawRect { x: 0, y: 0, w: 1920, h: 1080 }]);
+    wm.x11.xinerama_screens = Some(vec![RawRect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1080,
+    }]);
     wm.handle_event(XEvent::ConfigureNotify {
         win: root,
         x: 0,
@@ -440,8 +474,18 @@ fn kill_client_graceful_vs_forced_and_unmanage() {
 fn interactive_move_mouse_and_resize_mouse() {
     let mut backend = MockBackend::new(3840, 1080);
     backend.xinerama_screens = Some(vec![
-        RawRect { x: 0, y: 0, w: 1920, h: 1080 },
-        RawRect { x: 1920, y: 0, w: 1920, h: 1080 },
+        RawRect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        },
+        RawRect {
+            x: 1920,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        },
     ]);
     backend.pointer_pos = Some((100, 100));
     let mut wm = make_wm_with(backend, Config::default());
@@ -562,7 +606,10 @@ fn button_press_key_press_configure_request_and_property_notify() {
         state: 0,
     });
     assert_eq!(wm.x11.spawned_cmds.len(), spawned_before + 1);
-    assert_eq!(wm.x11.spawned_cmds.last().unwrap(), &vec!["ghosttmux".to_string()]);
+    assert_eq!(
+        wm.x11.spawned_cmds.last().unwrap(),
+        &vec!["ghosttmux".to_string()]
+    );
 
     // KeyPress Super+t with NumLock + CapsLock still triggers Tile layout
     let kc_t = wm.x11.keycode_for(XK_T);
@@ -706,7 +753,14 @@ fn systray_full_lifecycle_and_edge_cases() {
     assert_eq!(tray_w1, wm.bh + 4);
 
     // Duplicate dock & malformed targets (tray_win, root, wmcheckwin, barwin, non-32 format) are ignored
-    for bad in [icon1, NONE_WIN, tray_win, wm.x11.root, wm.wmcheckwin, wm.mons[0].barwin] {
+    for bad in [
+        icon1,
+        NONE_WIN,
+        tray_win,
+        wm.x11.root,
+        wm.wmcheckwin,
+        wm.mons[0].barwin,
+    ] {
         wm.handle_event(XEvent::ClientMessage {
             win: tray_win,
             message_type: op,
@@ -802,6 +856,13 @@ fn dmenu_spawn_run_loop_quit_and_cleanup() {
     assert_eq!(wm.x11.spawned_cmds[0][0], "dmenu");
     assert_eq!(wm.x11.spawned_cmds[0][2], "0");
     assert!(wm.x11.spawned_cmds[0].iter().any(|a| a == "--run"));
+    assert!(
+        wm.x11.spawned_cmds[0]
+            .windows(2)
+            .any(|w| w[0] == "--tmux-session" && w[1] == "floaty"),
+        "dmenu spawn should target floaty tmux session: {:?}",
+        wm.x11.spawned_cmds[0]
+    );
 
     // Drive run_loop until Quit
     wm.x11.events.push_back(XEvent::Other {

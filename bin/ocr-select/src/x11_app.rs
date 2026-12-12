@@ -198,7 +198,10 @@ fn blit_rect(
     let dw = r.w as usize;
     let dh = r.h as usize;
     let row_bytes = dw * 4;
-    let max_req = conn.maximum_request_bytes().saturating_sub(64).max(row_bytes);
+    let max_req = conn
+        .maximum_request_bytes()
+        .saturating_sub(64)
+        .max(row_bytes);
     let rows_per_chunk = (max_req / row_bytes).max(1).min(dh);
 
     let full_width = r.x == 0 && dw == canvas.width;
@@ -257,9 +260,7 @@ pub fn copy_to_clipboard(text: &str, copy_primary: bool) -> Result<(), String> {
                 .write_all(text.as_bytes())
                 .map_err(|e| format!("{program} write: {e}"))?;
         }
-        let status = child
-            .wait()
-            .map_err(|e| format!("{program} wait: {e}"))?;
+        let status = child.wait().map_err(|e| format!("{program} wait: {e}"))?;
         if status.success() {
             Ok(())
         } else {
@@ -378,8 +379,7 @@ pub fn run_headless_bench(opts: AppOptions) -> Result<(u128, u128, Vec<WordBox>)
     let root = screen.root;
     let width = screen.width_in_pixels as usize;
     let height = screen.height_in_pixels as usize;
-    let lsb_first =
-        conn.setup().image_byte_order == x11rb::protocol::xproto::ImageOrder::LSB_FIRST;
+    let lsb_first = conn.setup().image_byte_order == x11rb::protocol::xproto::ImageOrder::LSB_FIRST;
     let (rm, gm, bm) = find_visual_masks(&conn, screen_num);
 
     let img_reply = conn
@@ -401,7 +401,12 @@ pub fn run_headless_bench(opts: AppOptions) -> Result<(u128, u128, Vec<WordBox>)
 
     let t_ocr = Instant::now();
     let engine = OcrEngine::new(opts.ocr);
-    let words = engine.run(&base_bgra, width, height, Rect::new(0, 0, width as i32, height as i32))?;
+    let words = engine.run(
+        &base_bgra,
+        width,
+        height,
+        Rect::new(0, 0, width as i32, height as i32),
+    )?;
     let ocr_ms = t_ocr.elapsed().as_millis();
     Ok((cap_ms, ocr_ms, words))
 }
@@ -416,8 +421,7 @@ pub fn run_overlay(opts: AppOptions) -> Result<(), String> {
     let root_depth = screen.root_depth;
     let width = screen.width_in_pixels as usize;
     let height = screen.height_in_pixels as usize;
-    let lsb_first =
-        conn.setup().image_byte_order == x11rb::protocol::xproto::ImageOrder::LSB_FIRST;
+    let lsb_first = conn.setup().image_byte_order == x11rb::protocol::xproto::ImageOrder::LSB_FIRST;
     let (rm, gm, bm) = find_visual_masks(&conn, screen_num);
 
     // 1. Capture the entire screen immediately (~3-5ms over local X11 Unix socket).
@@ -441,7 +445,8 @@ pub fn run_overlay(opts: AppOptions) -> Result<(), String> {
     // Share immutable screenshot bytes with background OCR worker without copying 8MB.
     let shared_bgra = Arc::new(base_bgra.clone());
     let hud_font = HudFont::load(&opts.font);
-    let mut canvas = OverlayCanvas::new(width, height, base_bgra, hud_font, Theme::from_dwm_config());
+    let mut canvas =
+        OverlayCanvas::new(width, height, base_bgra, hud_font, Theme::from_dwm_config());
 
     // 2. Create cursors & borderless fullscreen override_redirect window (bypasses dwm).
     let cursor_font = conn
@@ -614,11 +619,7 @@ pub fn run_overlay(opts: AppOptions) -> Result<(), String> {
                                     && (px - last_click_pos.0).abs() <= 8
                                     && (py - last_click_pos.1).abs() <= 8
                             });
-                            click_streak = if is_rapid {
-                                (click_streak % 3) + 1
-                            } else {
-                                1
-                            };
+                            click_streak = if is_rapid { (click_streak % 3) + 1 } else { 1 };
                             last_click_time = Some(now);
                             last_click_pos = (px, py);
 
@@ -842,9 +843,7 @@ pub fn run_overlay(opts: AppOptions) -> Result<(), String> {
         // Compute dirty bounds from selection and HUD changes.
         let cur_sel_bounds = selection_bounds(&doc, &selection);
         if cur_sel_bounds != prev_sel_bounds || dragging {
-            pending_dirty = pending_dirty
-                .union(prev_sel_bounds)
-                .union(cur_sel_bounds);
+            pending_dirty = pending_dirty.union(prev_sel_bounds).union(cur_sel_bounds);
             prev_sel_bounds = cur_sel_bounds;
         }
 

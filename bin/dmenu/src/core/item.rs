@@ -152,6 +152,8 @@ impl Items {
             return None;
         }
         let (pi, p) = Partition::decompose(&self.cached_partitions, self.curr);
-        self.cached_partitions.get(p).and_then(|part| part.data.get(pi))
+        self.cached_partitions
+            .get(p)
+            .and_then(|part| part.data.get(pi))
     }
 }

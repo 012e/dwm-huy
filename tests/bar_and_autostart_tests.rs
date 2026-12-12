@@ -61,13 +61,25 @@ cpu0 500 50 250 4000 100 25 25 50 0 0
     // Zero delta or counter reset -> safe 0.0%
     assert_eq!(compute_cpu_percent(s1, s1), 0.0);
     assert_eq!(
-        compute_cpu_percent(s2, CpuSample { total: 50, idle: 40 }),
+        compute_cpu_percent(
+            s2,
+            CpuSample {
+                total: 50,
+                idle: 40
+            }
+        ),
         0.0
     );
 
     // Minimal 4-field cpu line & malformed inputs
     let short = parse_proc_stat("cpu  10 20 30 40\n").unwrap();
-    assert_eq!(short, CpuSample { total: 100, idle: 40 });
+    assert_eq!(
+        short,
+        CpuSample {
+            total: 100,
+            idle: 40
+        }
+    );
     assert_eq!(parse_proc_stat("not-cpu 1 2 3 4"), None);
     assert_eq!(parse_proc_stat("cpu  10 20"), None);
     assert_eq!(parse_proc_stat(""), None);
@@ -219,9 +231,18 @@ fn bar_collector_multi_tick_and_low_battery() {
     };
     let source = MockBarSource {
         cpu_samples: VecDeque::from([
-            Some(CpuSample { total: 1000, idle: 900 }),
-            Some(CpuSample { total: 1100, idle: 950 }), // 50% on first tick
-            Some(CpuSample { total: 1300, idle: 1130 }), // 10% on second tick
+            Some(CpuSample {
+                total: 1000,
+                idle: 900,
+            }),
+            Some(CpuSample {
+                total: 1100,
+                idle: 950,
+            }), // 50% on first tick
+            Some(CpuSample {
+                total: 1300,
+                idle: 1130,
+            }), // 10% on second tick
         ]),
         ram_mb: Some(3200),
         volume: "muted".to_string(),
@@ -410,9 +431,18 @@ fn scheduled_ticks_refresh_only_time_every_second_and_stats_every_interval() {
         bat_reads: 0,
         date_reads: 0,
         cpu_samples: VecDeque::from([
-            CpuSample { total: 1000, idle: 900 },
-            CpuSample { total: 1100, idle: 950 }, // 50.0% at t=0
-            CpuSample { total: 1300, idle: 1130 }, // 10.0% at t=5s
+            CpuSample {
+                total: 1000,
+                idle: 900,
+            },
+            CpuSample {
+                total: 1100,
+                idle: 950,
+            }, // 50.0% at t=0
+            CpuSample {
+                total: 1300,
+                idle: 1130,
+            }, // 10.0% at t=5s
         ]),
         ram_mb: 4000,
         volume: "50".to_string(),
@@ -438,7 +468,10 @@ fn scheduled_ticks_refresh_only_time_every_second_and_stats_every_interval() {
         let bar = collector.collect_scheduled(t0 + Duration::from_secs(sec));
         assert_eq!(
             bar,
-            format!("| 50.0% 4000MB | 50 | Wed 25/11 01:00:{:02} | C90 |", sec + 1)
+            format!(
+                "| 50.0% 4000MB | 50 | Wed 25/11 01:00:{:02} | C90 |",
+                sec + 1
+            )
         );
     }
     assert_eq!(collector.source().cpu_reads, 2);
@@ -480,7 +513,11 @@ fn nonblocking_prime_and_wm_builtin_bar_tick() {
 
     // Tick updates wm.stext directly in memory (no X11 WM_NAME round-trip)
     assert!(wm.tick_builtin_bar(t0));
-    assert!(wm.stext.starts_with("| ") && wm.stext.ends_with(" |") && wm.stext.matches('|').count() == 5);
+    assert!(
+        wm.stext.starts_with("| ")
+            && wm.stext.ends_with(" |")
+            && wm.stext.matches('|').count() == 5
+    );
 }
 
 // =========================================================================
@@ -494,8 +531,20 @@ fn autostart_default_config_matches_original_script() {
     assert!(cfg.enable_bar);
     assert_eq!(cfg.delayed_wait, Duration::from_secs(3));
     assert!(cfg.immediate_cmds.contains(&vec!["remapkey".into()]));
-    assert!(cfg.immediate_cmds.contains(&vec!["xset".into(), "dpms".into(), "0".into(), "0".into(), "300".into()]));
-    assert!(cfg.immediate_cmds.contains(&vec!["xset".into(), "r".into(), "rate".into(), "150".into(), "40".into()]));
+    assert!(cfg.immediate_cmds.contains(&vec![
+        "xset".into(),
+        "dpms".into(),
+        "0".into(),
+        "0".into(),
+        "300".into()
+    ]));
+    assert!(cfg.immediate_cmds.contains(&vec![
+        "xset".into(),
+        "r".into(),
+        "rate".into(),
+        "150".into(),
+        "40".into()
+    ]));
     assert!(cfg.immediate_cmds.contains(&vec!["firefox".into()]));
     assert_eq!(
         cfg.chained_cmds,
@@ -506,7 +555,10 @@ fn autostart_default_config_matches_original_script() {
     );
     assert!(cfg.delayed_cmds.contains(&vec!["copyq".into()]));
     assert!(cfg.delayed_cmds.contains(&vec!["dunst".into()]));
-    assert!(cfg.delayed_cmds.contains(&vec!["picom".into(), "--backend=glx".into()]));
+    assert!(
+        cfg.delayed_cmds
+            .contains(&vec!["picom".into(), "--backend=glx".into()])
+    );
     assert!(cfg.delayed_cmds.contains(&vec![
         "ghostty".into(),
         "--initial-command=tmux new -A -s floaty".into(),

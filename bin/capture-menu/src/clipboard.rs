@@ -176,6 +176,11 @@ fn spawn_clipboard_daemon(payload: &ClipboardPayload) -> Result<(), String> {
 
 /// Entry point when `capture-menu` is spawned internally with [`CLIPBOARD_DAEMON_ARG`].
 pub fn run_clipboard_daemon() -> Result<(), String> {
+    // Detach into a new session without a controlling terminal so short-lived PTY launchers
+    // (e.g. `dmenu --run` running `fish -c capture-menu` in a tmux pane) do not kill this
+    // selection holder with `SIGHUP` when the parent exits and the PTY closes.
+    let _ = rustix::process::setsid();
+
     let mut raw = Vec::new();
     io::stdin()
         .read_to_end(&mut raw)

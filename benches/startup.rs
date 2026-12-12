@@ -91,7 +91,15 @@ fn print_json(results: &[BenchResult]) {
         let comma = if i + 1 < results.len() { "," } else { "" };
         println!(
             "    \"{}\": {{\"min_ms\": {:.4}, \"p50_ms\": {:.4}, \"mean_ms\": {:.4}, \"p95_ms\": {:.4}, \"max_ms\": {:.4}, \"stddev_ms\": {:.4}, \"iters\": {}}}{}",
-            r.name, s.min, s.p50, s.mean, s.p95, s.max, s.stddev, r.samples_ms.len(), comma
+            r.name,
+            s.min,
+            s.p50,
+            s.mean,
+            s.p95,
+            s.max,
+            s.stddev,
+            r.samples_ms.len(),
+            comma
         );
     }
     println!("  }}");
@@ -197,16 +205,21 @@ fn main() {
             "nonexistent-font-xyz-99999:size=13.5".to_string(),
             "monospace:size=13.5".to_string(),
         ];
-        results.push(run_bench("fontset_create_missing_fallback", warmup, iters, || {
-            let mut drw = Drw::create(Arc::clone(&shared_conn), screen_num, root, sw, sh);
-            let t0 = Instant::now();
-            let count = drw.fontset_create(&missing_fonts);
-            let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
-            assert!(count > 0);
-            black_box(count);
-            drop(drw);
-            elapsed
-        }));
+        results.push(run_bench(
+            "fontset_create_missing_fallback",
+            warmup,
+            iters,
+            || {
+                let mut drw = Drw::create(Arc::clone(&shared_conn), screen_num, root, sw, sh);
+                let t0 = Instant::now();
+                let count = drw.fontset_create(&missing_fonts);
+                let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
+                assert!(count > 0);
+                black_box(count);
+                drop(drw);
+                elapsed
+            },
+        ));
 
         results.push(run_bench("first_bar_text_ascii", warmup, iters, || {
             let mut drw = Drw::create(Arc::clone(&shared_conn), screen_num, root, sw, sh);
@@ -283,8 +296,7 @@ fn main() {
 
         results.push(run_bench("in_process_startup_total", warmup, iters, || {
             let t0 = Instant::now();
-            let backend =
-                X11rbBackend::connect(None, &default_cfg, true).expect("backend connect");
+            let backend = X11rbBackend::connect(None, &default_cfg, true).expect("backend connect");
             let mut wm = WindowManager::new(backend, default_cfg.clone());
             wm.scan();
             wm.x11.sync(false);
@@ -294,7 +306,9 @@ fn main() {
             elapsed
         }));
     } else if !json_output {
-        eprintln!("Note: DISPLAY is not set; skipping live X11 stage benchmarks (run `just bench` for full suite).");
+        eprintln!(
+            "Note: DISPLAY is not set; skipping live X11 stage benchmarks (run `just bench` for full suite)."
+        );
     }
 
     if json_output {
