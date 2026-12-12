@@ -23,14 +23,14 @@ USAGE:
     ocr-select [OPTIONS]
 
 OPTIONS:
-    -m, --model <MODEL>   OCR model: tiny (~6.2MB), small (~30MB, default),
-                          medium (~138MB), or tesseract (system vie+eng)
+    -m, --model <MODEL>   OCR model: hybrid (PP-OCRv6 det + Tesseract vie+eng, default),
+                          tiny (~6.2MB), small (~30MB), medium (~138MB), or tesseract
         --model-dir <DIR> Custom directory for cached ONNX models
         --download-models Download the selected ONNX model files and exit
         --bench           Capture screen headlessly, benchmark OCR, and print stats
     -fn, --font <SPEC>    Fontconfig font spec (default: from dwm's src/config.rs)
         --min-conf <N>    Minimum word confidence 0..100 (default: 40)
-    -l, --lang <LANG>     Tesseract language(s) when using --model tesseract (default: auto)
+    -l, --lang <LANG>     Tesseract language(s) for hybrid/tesseract (default: auto vie+eng)
         --psm <N>         Tesseract page segmentation mode (default: 11)
         --no-invert       Tesseract only: disable dark-mode inverted pass
         --stdout          Also print copied text to stdout
@@ -67,7 +67,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
             "-h" | "--help" => return Ok(CliCommand::Help),
             "-m" | "--model" => {
                 let val = it.next().ok_or_else(|| {
-                    format!("{arg} requires a model (tiny, small, medium, tesseract)")
+                    format!("{arg} requires a model (hybrid, tiny, small, medium, tesseract)")
                 })?;
                 opts.ocr.model = OcrModel::parse(&val)?;
             }
@@ -130,12 +130,16 @@ fn main() {
             match ensure_model_files(opts.ocr.model, opts.ocr.model_dir.as_deref()) {
                 Ok(Some((det, rec, dict))) => {
                     println!(
-                        "Ready ({}):\n  det:  {}\n  rec:  {}\n  dict: {}",
+                        "Ready ({}):\n  det:  {}",
                         opts.ocr.model.label(),
-                        det.display(),
-                        rec.display(),
-                        dict.display()
+                        det.display()
                     );
+                    if let Some(rec) = rec {
+                        println!("  rec:  {}", rec.display());
+                    }
+                    if let Some(dict) = dict {
+                        println!("  dict: {}", dict.display());
+                    }
                 }
                 Ok(None) => println!(
                     "{} uses system binaries (no model download needed).",
@@ -181,7 +185,7 @@ mod tests {
     use crate::layout::{Granularity, OcrDocument, Selection, TextPos};
     use crate::ocr::{
         OcrConfig, OcrEngine, OcrModel, Rect, WordBox, bgra_to_pgm, merge_dual_pass,
-        parse_tesseract_tsv,
+        normalize_line_crop, pack_strip_pgm, parse_strip_tsv, parse_tesseract_tsv,
     };
     use crate::render::{OverlayCanvas, RenderParams};
 
@@ -386,5 +390,67 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
         });
         let res = engine.run(&bgra, 200, 80, Rect::new(0, 0, 200, 80));
         assert!(res.is_ok(), "tesseract should run cleanly: {res:?}");
+    }
+
+    #[test]
+    fn default_model_is_hybrid_and_parses_all_variants() {
+        assert_eq!(OcrConfig::default().model, OcrModel::Hybrid);
+        assert_eq!(OcrModel::parse("hybrid").unwrap(), OcrModel::Hybrid);
+        assert_eq!(OcrModel::parse("auto").unwrap(), OcrModel::Hybrid);
+        assert_eq!(OcrModel::parse("vi").unwrap(), OcrModel::Hybrid);
+        assert_eq!(OcrModel::parse("tiny").unwrap(), OcrModel::PpOcrV6Tiny);
+        assert_eq!(OcrModel::parse("small").unwrap(), OcrModel::PpOcrV6Small);
+        assert_eq!(OcrModel::parse("medium").unwrap(), OcrModel::PpOcrV6Medium);
+        assert_eq!(OcrModel::parse("tesseract").unwrap(), OcrModel::Tesseract);
+    }
+
+    #[test]
+    fn normalize_line_crop_handles_light_dark_and_midgray_polarity() {
+        // 40x20 image with white text (245) on a medium-grey pill (180) -> must invert to dark ink on white bg.
+        let (w, h) = (40usize, 20usize);
+        let mut bgra = vec![180u8; w * h * 4];
+        for y in 6..14 {
+            for x in 10..30 {
+                let idx = (y * w + x) * 4;
+                bgra[idx] = 245;
+                bgra[idx + 1] = 245;
+                bgra[idx + 2] = 245;
+                bgra[idx + 3] = 255;
+            }
+        }
+        let norm = normalize_line_crop(&bgra, w, h, Rect::new(0, 0, w as i32, h as i32));
+        // Upscaled from 20px into Tesseract's target band (40px).
+        assert_eq!(norm.h, 40);
+        assert_eq!(norm.w, 80);
+        // Corner background must normalize to pure white (255), center glyph stroke to dark (<= 10).
+        assert_eq!(norm.pixels[0], 255);
+        assert!(norm.pixels[(norm.h / 2) * norm.w + (norm.w / 2)] <= 10);
+    }
+
+    #[test]
+    fn strip_packing_and_tsv_roundtrip_preserves_vietnamese_and_coords() {
+        let bgra = vec![255u8; 400 * 200 * 4];
+        let line1 = normalize_line_crop(&bgra, 400, 200, Rect::new(50, 30, 120, 20));
+        let line2 = normalize_line_crop(&bgra, 400, 200, Rect::new(50, 70, 160, 20));
+        let (pgm, bands) = pack_strip_pgm(&[line1, line2]);
+        assert!(pgm.starts_with(b"P5\n"));
+        assert_eq!(bands.len(), 2);
+
+        // Simulate Tesseract TSV hits in each band with full Vietnamese diacritics.
+        let tsv = format!(
+            "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+             5\t1\t1\t1\t1\t1\t20\t{}\t100\t30\t93.0\tĐỒNG\n\
+             5\t1\t1\t1\t2\t1\t40\t{}\t120\t30\t91.5\tĐiện\n",
+            bands[0].strip_y + 4,
+            bands[1].strip_y + 4,
+        );
+        let words = parse_strip_tsv(&tsv, &bands, 40.0);
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].text, "ĐỒNG");
+        assert_eq!(words[0].rect.x, 50);
+        assert_eq!(words[0].rect.y, 32);
+        assert_eq!(words[1].text, "Điện");
+        assert_eq!(words[1].rect.x, 60);
+        assert_eq!(words[1].rect.y, 72);
     }
 }

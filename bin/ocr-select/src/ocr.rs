@@ -1,4 +1,5 @@
-//! Neural PP-OCRv6 (`oar-ocr` / ONNX Runtime) and dual-pass Tesseract OCR backends.
+//! Hybrid PP-OCRv6 DBNet++ detection + Tesseract (`vie+eng`) recognition, pure neural
+//! PP-OCRv6 (`oar-ocr` / ONNX Runtime), and dual-pass Tesseract OCR backends.
 
 use std::env;
 use std::fs;
@@ -12,6 +13,7 @@ use image::RgbImage;
 use oar_ocr::domain::TextRegion;
 use oar_ocr::domain::tasks::TextDetectionConfig;
 use oar_ocr::oarocr::{OAROCR, OAROCRBuilder};
+use oar_ocr::predictors::TextDetectionPredictor;
 use oar_ocr::processors::BoundingBox;
 
 const HF_PPOCRV6_BASE: &str = "https://huggingface.co/42ailab/PaddleOCR-ONNX/resolve/main";
@@ -237,20 +239,25 @@ impl WordBox {
 /// Selectable OCR model / engine backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OcrModel {
-    /// PP-OCRv6 Tiny (~6.2 MB total): fastest neural OCR on CPU.
-    PpOcrV6Tiny,
-    /// PP-OCRv6 Small (~30 MB total): balanced speed & accuracy on dark & light UIs.
+    /// PP-OCRv6 DBNet++ text detection + polarity-normalized parallel Tesseract (`vie+eng`)
+    /// recognition. Combines neural dark/light/colored-UI text detection with full Vietnamese
+    /// and English diacritic accuracy; falls back to PP-OCRv6 Small if `tesseract` is absent.
     #[default]
+    Hybrid,
+    /// PP-OCRv6 Tiny (~6.2 MB total): fastest neural OCR on CPU (CJK + ASCII/basic Latin).
+    PpOcrV6Tiny,
+    /// PP-OCRv6 Small (~30 MB total): pure neural OCR (CJK + ASCII/basic Latin).
     PpOcrV6Small,
-    /// PP-OCRv6 Medium (~138 MB total): highest-accuracy neural OCR under 200 MB.
+    /// PP-OCRv6 Medium (~138 MB total): highest-accuracy pure neural OCR under 200 MB.
     PpOcrV6Medium,
-    /// System Tesseract CLI (dual-pass light+dark, supports full `vie+eng`).
+    /// System Tesseract CLI (dual-pass light+dark, supports full `vie+eng`, no ONNX models).
     Tesseract,
 }
 
 impl OcrModel {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.to_ascii_lowercase().as_str() {
+            "hybrid" | "auto" | "vi" | "vie" => Ok(Self::Hybrid),
             "tiny" | "v6-tiny" | "ppocrv6-tiny" | "pp-ocrv6-tiny" => Ok(Self::PpOcrV6Tiny),
             "small" | "v6-small" | "ppocrv6-small" | "pp-ocrv6-small" => Ok(Self::PpOcrV6Small),
             "medium" | "v6-medium" | "ppocrv6-medium" | "pp-ocrv6-medium" => {
@@ -258,13 +265,14 @@ impl OcrModel {
             }
             "tesseract" | "tess" => Ok(Self::Tesseract),
             other => Err(format!(
-                "unknown --model '{other}' (expected: tiny, small, medium, or tesseract)"
+                "unknown --model '{other}' (expected: hybrid, tiny, small, medium, or tesseract)"
             )),
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Hybrid => "Hybrid (PP-OCRv6 + Tesseract)",
             Self::PpOcrV6Tiny => "PP-OCRv6 Tiny",
             Self::PpOcrV6Small => "PP-OCRv6 Small",
             Self::PpOcrV6Medium => "PP-OCRv6 Medium",
@@ -272,8 +280,18 @@ impl OcrModel {
         }
     }
 
+    fn det_model_file(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Hybrid | Self::PpOcrV6Small => Some((HF_PPOCRV6_BASE, "pp-ocrv6_small_det.onnx")),
+            Self::PpOcrV6Tiny => Some((MS_OAR_BASE, "pp-ocrv6_tiny_det.onnx")),
+            Self::PpOcrV6Medium => Some((HF_PPOCRV6_BASE, "pp-ocrv6_medium_det.onnx")),
+            Self::Tesseract => None,
+        }
+    }
+
     fn model_files(self) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
         match self {
+            Self::Hybrid => None,
             Self::PpOcrV6Tiny => Some((
                 MS_OAR_BASE,
                 "pp-ocrv6_tiny_det.onnx",
@@ -300,7 +318,7 @@ impl OcrModel {
 /// Configuration for running OCR.
 #[derive(Debug, Clone)]
 pub struct OcrConfig {
-    /// Selected OCR model/engine (default: PP-OCRv6 Small).
+    /// Selected OCR model/engine (default: Hybrid PP-OCRv6 det + Tesseract `vie+eng`).
     pub model: OcrModel,
     /// Optional override directory containing ONNX model files.
     pub model_dir: Option<PathBuf>,
@@ -317,7 +335,7 @@ pub struct OcrConfig {
 impl Default for OcrConfig {
     fn default() -> Self {
         Self {
-            model: OcrModel::PpOcrV6Small,
+            model: OcrModel::Hybrid,
             model_dir: None,
             min_conf: 40.0,
             lang: None,
@@ -370,11 +388,35 @@ fn download_file(url: &str, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Ensure the ONNX text-detection model file exists on disk, downloading it once if absent.
+pub fn ensure_det_model_file(
+    model: OcrModel,
+    model_dir: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    let Some((base_url, det_name)) = model.det_model_file() else {
+        return Ok(None);
+    };
+    let dir = model_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_model_dir);
+    let det = dir.join(det_name);
+    let exists_nonempty = fs::metadata(&det).is_ok_and(|m| m.len() > 0);
+    if !exists_nonempty {
+        let url = format!("{base_url}/{det_name}");
+        download_file(&url, &det)?;
+    }
+    Ok(Some(det))
+}
+
 /// Ensure all required ONNX files for `model` exist on disk, downloading them once if absent.
 pub fn ensure_model_files(
     model: OcrModel,
     model_dir: Option<&Path>,
-) -> Result<Option<(PathBuf, PathBuf, PathBuf)>, String> {
+) -> Result<Option<(PathBuf, Option<PathBuf>, Option<PathBuf>)>, String> {
+    if model == OcrModel::Hybrid {
+        let det = ensure_det_model_file(model, model_dir)?;
+        return Ok(det.map(|d| (d, None, None)));
+    }
     let Some((base_url, det_name, rec_name, dict_name)) = model.model_files() else {
         return Ok(None);
     };
@@ -394,13 +436,25 @@ pub fn ensure_model_files(
         }
     }
 
-    Ok(Some((det, rec, dict)))
+    Ok(Some((det, Some(rec), Some(dict))))
 }
 
-/// Reusable OCR engine holding a lazily initialized ONNX Runtime session.
+/// Check whether system `tesseract` is executable on `PATH`.
+fn tesseract_available() -> bool {
+    Command::new("tesseract")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Reusable OCR engine holding lazily initialized ONNX Runtime sessions.
 pub struct OcrEngine {
     cfg: OcrConfig,
     oar: Mutex<Option<OAROCR>>,
+    det: Mutex<Option<TextDetectionPredictor>>,
 }
 
 impl OcrEngine {
@@ -408,6 +462,7 @@ impl OcrEngine {
         Self {
             cfg,
             oar: Mutex::new(None),
+            det: Mutex::new(None),
         }
     }
 
@@ -423,15 +478,104 @@ impl OcrEngine {
             return Ok(Vec::new());
         }
         match self.cfg.model {
+            OcrModel::Hybrid => {
+                if tesseract_available() {
+                    self.run_hybrid(bgra, frame_w, frame_h, crop)
+                } else {
+                    self.run_ppocrv6(OcrModel::PpOcrV6Small, bgra, frame_w, frame_h, crop)
+                }
+            }
             OcrModel::Tesseract => run_tesseract(bgra, frame_w, frame_h, crop, &self.cfg),
-            OcrModel::PpOcrV6Tiny | OcrModel::PpOcrV6Small | OcrModel::PpOcrV6Medium => {
-                self.run_ppocrv6(bgra, frame_w, frame_h, crop)
+            model @ (OcrModel::PpOcrV6Tiny | OcrModel::PpOcrV6Small | OcrModel::PpOcrV6Medium) => {
+                self.run_ppocrv6(model, bgra, frame_w, frame_h, crop)
             }
         }
     }
 
+    fn run_hybrid(
+        &self,
+        bgra: &[u8],
+        frame_w: usize,
+        frame_h: usize,
+        crop: Rect,
+    ) -> Result<Vec<WordBox>, String> {
+        let det_boxes = {
+            let mut guard = self
+                .det
+                .lock()
+                .map_err(|_| "OCR detector mutex poisoned".to_string())?;
+            if guard.is_none() {
+                let det_path =
+                    ensure_det_model_file(OcrModel::Hybrid, self.cfg.model_dir.as_deref())?
+                        .ok_or_else(|| "missing detector model spec".to_string())?;
+                let predictor = TextDetectionPredictor::builder()
+                    .score_threshold(0.2)
+                    .box_threshold(0.45)
+                    .unclip_ratio(1.5)
+                    .max_candidates(3000)
+                    .build(det_path)
+                    .map_err(|e| format!("failed to initialize PP-OCRv6 detector: {e}"))?;
+                *guard = Some(predictor);
+            }
+            let predictor = guard.as_ref().unwrap();
+            let det_scale = if (crop.w as i64) * (crop.h as i64) <= 640 * 480 {
+                2
+            } else {
+                1
+            };
+            let rgb_img = bgra_to_rgb_image(bgra, frame_w, frame_h, crop, det_scale);
+            let out = predictor
+                .predict(vec![rgb_img])
+                .map_err(|e| format!("PP-OCRv6 detection failed: {e}"))?;
+
+            let mut boxes = Vec::new();
+            if let Some(detections) = out.detections.first() {
+                for d in detections {
+                    let raw = bbox_to_rect(&d.bbox, crop.x, crop.y, det_scale);
+                    if raw.w < 4 || raw.h < 6 {
+                        continue;
+                    }
+                    // Modest padding keeps Vietnamese stacked diacritics intact without bleeding
+                    // into neighboring lines.
+                    let pad_x = (raw.h / 5).clamp(3, 8);
+                    let pad_y = (raw.h / 8).clamp(2, 5);
+                    let padded = Rect::new(
+                        raw.x - pad_x,
+                        raw.y - pad_y,
+                        raw.w + pad_x * 2,
+                        raw.h + pad_y * 2,
+                    )
+                    .clamp(frame_w as i32, frame_h as i32);
+                    if padded.w >= 4 && padded.h >= 6 {
+                        boxes.push(padded);
+                    }
+                }
+            }
+            dedup_line_rects(boxes)
+        };
+
+        if det_boxes.is_empty() {
+            let is_subregion = crop.w < frame_w as i32 || crop.h < frame_h as i32;
+            if is_subregion && crop.w <= 640 && crop.h <= 480 {
+                return run_tesseract(bgra, frame_w, frame_h, crop, &self.cfg);
+            }
+            return Ok(Vec::new());
+        }
+
+        let lang = resolve_lang(self.cfg.lang.as_deref());
+        recognize_detected_lines_tesseract(
+            bgra,
+            frame_w,
+            frame_h,
+            &det_boxes,
+            &lang,
+            self.cfg.min_conf,
+        )
+    }
+
     fn run_ppocrv6(
         &self,
+        model: OcrModel,
         bgra: &[u8],
         frame_w: usize,
         frame_h: usize,
@@ -443,14 +587,17 @@ impl OcrEngine {
             .map_err(|_| "OCR engine mutex poisoned".to_string())?;
 
         if guard.is_none() {
-            let (det, rec, dict) =
-                ensure_model_files(self.cfg.model, self.cfg.model_dir.as_deref())?
-                    .ok_or_else(|| "missing ONNX model spec".to_string())?;
+            let (det, Some(rec), Some(dict)) =
+                ensure_model_files(model, self.cfg.model_dir.as_deref())?
+                    .ok_or_else(|| "missing ONNX model spec".to_string())?
+            else {
+                return Err("missing ONNX recognition model or dictionary".to_string());
+            };
 
             // Official PP-OCRv6 DBNet++ thresholds (matches oar-ocr's pp_ocrv6_detection_config).
             let det_cfg = TextDetectionConfig {
                 score_threshold: 0.2,
-                box_threshold: if self.cfg.model == OcrModel::PpOcrV6Tiny {
+                box_threshold: if model == OcrModel::PpOcrV6Tiny {
                     0.4
                 } else {
                     0.45
@@ -644,6 +791,418 @@ pub fn bgra_to_rgb_image(
     }
 
     RgbImage::from_raw(out_w as u32, out_h as u32, rgb).expect("RGB buffer length matches dims")
+}
+
+// ---------------------------------------------------------------------------
+// Hybrid backend: PP-OCRv6 DBNet++ detection + polarity-normalized Tesseract
+// ---------------------------------------------------------------------------
+
+const STRIP_MARGIN_X: usize = 20;
+const STRIP_GAP_Y: usize = 24;
+
+/// Polarity- and contrast-normalized grayscale crop of a single detected text line.
+#[derive(Debug, Clone)]
+pub struct NormalizedLine {
+    pub src_rect: Rect,
+    pub w: usize,
+    pub h: usize,
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub pixels: Vec<u8>,
+}
+
+/// Placement metadata for one [`NormalizedLine`] inside a packed vertical PGM strip.
+#[derive(Debug, Clone, Copy)]
+pub struct StripBand {
+    pub strip_y: i32,
+    pub scaled_w: i32,
+    pub scaled_h: i32,
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub src_rect: Rect,
+}
+
+fn dedup_line_rects(mut rects: Vec<Rect>) -> Vec<Rect> {
+    rects.sort_by(|a, b| a.y.cmp(&b.y).then_with(|| a.x.cmp(&b.x)));
+    let mut kept: Vec<Rect> = Vec::with_capacity(rects.len());
+    for cand in rects {
+        let cand_area = cand.area().max(1);
+        let dup = kept.iter().any(|existing| {
+            if !cand.intersects(*existing) {
+                return false;
+            }
+            let inter = cand.intersection_area(*existing);
+            let min_area = cand_area.min(existing.area().max(1));
+            let containment = inter as f32 / min_area as f32;
+            cand.iou(*existing) > 0.5 || containment > 0.85
+        });
+        if !dup {
+            kept.push(cand);
+        }
+    }
+    kept
+}
+
+/// Extract a detected text line from BGRA, invert dark-background crops so text is always dark
+/// on a bright background, stretch contrast onto white (`255`), and resize height into Tesseract's
+/// optimal LSTM band (`32..=68` px).
+pub fn normalize_line_crop(
+    bgra: &[u8],
+    frame_w: usize,
+    frame_h: usize,
+    rect: Rect,
+) -> NormalizedLine {
+    let rect = rect.clamp(frame_w as i32, frame_h as i32);
+    let cw = rect.w.max(1) as usize;
+    let ch = rect.h.max(1) as usize;
+    let cx = rect.x as usize;
+    let cy = rect.y as usize;
+
+    let mut raw = Vec::with_capacity(cw * ch);
+    for row in 0..ch {
+        let base = ((cy + row) * frame_w + cx) * 4;
+        for col in 0..cw {
+            let idx = base + col * 4;
+            let b = bgra[idx] as u32;
+            let g = bgra[idx + 1] as u32;
+            let r = bgra[idx + 2] as u32;
+            raw.push(((77 * r + 150 * g + 29 * b) >> 8) as u8);
+        }
+    }
+
+    // Estimate background luma from perimeter pixels (median is robust against strokes touching
+    // the crop edge).
+    let mut border = Vec::with_capacity(cw * 2 + ch * 2);
+    for col in 0..cw {
+        border.push(raw[col]);
+        if ch > 1 {
+            border.push(raw[(ch - 1) * cw + col]);
+        }
+    }
+    for row in 1..ch.saturating_sub(1) {
+        border.push(raw[row * cw]);
+        if cw > 1 {
+            border.push(raw[row * cw + cw - 1]);
+        }
+    }
+    border.sort_unstable();
+    let bg = border.get(border.len() / 2).copied().unwrap_or(255);
+
+    // Decide polarity by comparing ink contrast above vs below the border background.
+    // Handles dark terminals, dark-blue badges, AND white-on-medium-grey pills (e.g. timestamps).
+    let mut raw_hist = [0usize; 256];
+    for &px in &raw {
+        raw_hist[px as usize] += 1;
+    }
+    let p_count = (raw.len() / 50).max(1);
+    let mut acc = 0usize;
+    let mut raw_p2 = 0u8;
+    for (val, &cnt) in raw_hist.iter().enumerate() {
+        acc += cnt;
+        if acc >= p_count {
+            raw_p2 = val as u8;
+            break;
+        }
+    }
+    acc = 0;
+    let mut raw_p98 = 255u8;
+    for (val, &cnt) in raw_hist.iter().enumerate().rev() {
+        acc += cnt;
+        if acc >= p_count {
+            raw_p98 = val as u8;
+            break;
+        }
+    }
+    let dark_dist = bg.saturating_sub(raw_p2);
+    let light_dist = raw_p98.saturating_sub(bg);
+
+    let (bg, ink) = if light_dist > dark_dist || (light_dist == dark_dist && bg < 128) {
+        for px in &mut raw {
+            *px = 255 - *px;
+        }
+        (255 - bg, 255 - raw_p98)
+    } else {
+        (bg, raw_p2)
+    };
+
+    // Contrast-stretch onto clean white (255) so the crop blends seamlessly into the strip canvas.
+    let hi = bg.saturating_sub(4);
+    if hi > ink.saturating_add(16) {
+        let range = (hi - ink) as u32;
+        for px in &mut raw {
+            if *px >= hi {
+                *px = 255;
+            } else if *px <= ink {
+                *px = 0;
+            } else {
+                *px = (((*px - ink) as u32 * 255) / range) as u8;
+            }
+        }
+    }
+
+    // Scale small UI lines up and oversized banner lines down into Tesseract's sweet spot.
+    let target_h = if ch < 32 {
+        (ch * 2).clamp(36, 56)
+    } else if ch > 68 {
+        56
+    } else {
+        ch
+    };
+
+    if target_h == ch {
+        return NormalizedLine {
+            src_rect: rect,
+            w: cw,
+            h: ch,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            pixels: raw,
+        };
+    }
+
+    let scale = target_h as f32 / ch as f32;
+    let dst_w = ((cw as f32 * scale).round() as usize).max(1);
+    let dst_h = target_h;
+    let mut scaled = Vec::with_capacity(dst_w * dst_h);
+
+    let x_ratio = if dst_w > 1 {
+        (cw - 1) as f32 / (dst_w - 1) as f32
+    } else {
+        0.0
+    };
+    let y_ratio = if dst_h > 1 {
+        (ch - 1) as f32 / (dst_h - 1) as f32
+    } else {
+        0.0
+    };
+
+    for dy in 0..dst_h {
+        let sy = dy as f32 * y_ratio;
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(ch - 1);
+        let wy = sy - y0 as f32;
+        let row0 = y0 * cw;
+        let row1 = y1 * cw;
+        for dx in 0..dst_w {
+            let sx = dx as f32 * x_ratio;
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(cw - 1);
+            let wx = sx - x0 as f32;
+
+            let p00 = raw[row0 + x0] as f32;
+            let p10 = raw[row0 + x1] as f32;
+            let p01 = raw[row1 + x0] as f32;
+            let p11 = raw[row1 + x1] as f32;
+
+            let top = p00 + (p10 - p00) * wx;
+            let bot = p01 + (p11 - p01) * wx;
+            let val = (top + (bot - top) * wy).round().clamp(0.0, 255.0) as u8;
+            scaled.push(val);
+        }
+    }
+
+    NormalizedLine {
+        src_rect: rect,
+        w: dst_w,
+        h: dst_h,
+        scale_x: dst_w as f32 / cw as f32,
+        scale_y: dst_h as f32 / ch as f32,
+        pixels: scaled,
+    }
+}
+
+/// Pack normalized text-line crops vertically onto a white `P5` PGM canvas for batch Tesseract OCR.
+pub fn pack_strip_pgm(lines: &[NormalizedLine]) -> (Vec<u8>, Vec<StripBand>) {
+    if lines.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let max_w = lines.iter().map(|l| l.w).max().unwrap_or(1);
+    let canvas_w = max_w + STRIP_MARGIN_X * 2;
+    let total_h: usize = STRIP_GAP_Y + lines.iter().map(|l| l.h + STRIP_GAP_Y).sum::<usize>();
+
+    let header = format!("P5\n{canvas_w} {total_h}\n255\n");
+    let mut pgm = Vec::with_capacity(header.len() + canvas_w * total_h);
+    pgm.extend_from_slice(header.as_bytes());
+    let data_offset = pgm.len();
+    pgm.resize(data_offset + canvas_w * total_h, 255u8);
+
+    let mut bands = Vec::with_capacity(lines.len());
+    let mut cur_y = STRIP_GAP_Y;
+    for line in lines {
+        for row in 0..line.h {
+            let dst_start = data_offset + (cur_y + row) * canvas_w + STRIP_MARGIN_X;
+            let src_start = row * line.w;
+            pgm[dst_start..dst_start + line.w]
+                .copy_from_slice(&line.pixels[src_start..src_start + line.w]);
+        }
+        bands.push(StripBand {
+            strip_y: cur_y as i32,
+            scaled_w: line.w as i32,
+            scaled_h: line.h as i32,
+            scale_x: line.scale_x,
+            scale_y: line.scale_y,
+            src_rect: line.src_rect,
+        });
+        cur_y += line.h + STRIP_GAP_Y;
+    }
+
+    (pgm, bands)
+}
+
+/// Parse Tesseract TSV output from a packed vertical strip and map word boxes back to screen space.
+pub fn parse_strip_tsv(tsv: &str, bands: &[StripBand], min_conf: f32) -> Vec<WordBox> {
+    let mut words = Vec::new();
+    let half_gap = (STRIP_GAP_Y / 2) as i32;
+    let margin_x = STRIP_MARGIN_X as i32;
+
+    for (line_idx, line) in tsv.lines().enumerate() {
+        if line_idx == 0 && line.starts_with("level\t") {
+            continue;
+        }
+        let mut cols = line.splitn(12, '\t');
+        let Some(level) = cols.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if level != 5 {
+            continue;
+        }
+        let _ = cols.next();
+        let _ = cols.next();
+        let _ = cols.next();
+        let _ = cols.next();
+        let _ = cols.next();
+
+        let (Some(left), Some(top), Some(width), Some(height), Some(conf), Some(raw_text)) = (
+            cols.next().and_then(|s| s.parse::<i32>().ok()),
+            cols.next().and_then(|s| s.parse::<i32>().ok()),
+            cols.next().and_then(|s| s.parse::<i32>().ok()),
+            cols.next().and_then(|s| s.parse::<i32>().ok()),
+            cols.next().and_then(|s| s.parse::<f32>().ok()),
+            cols.next(),
+        ) else {
+            continue;
+        };
+
+        let text = raw_text.trim();
+        if text.is_empty() || conf < min_conf || width <= 0 || height <= 0 {
+            continue;
+        }
+
+        let cy = top + height / 2;
+        let Some(band) = bands
+            .iter()
+            .find(|b| cy >= b.strip_y - half_gap && cy < b.strip_y + b.scaled_h + half_gap)
+        else {
+            continue;
+        };
+
+        let rel_x0 = (left - margin_x).clamp(0, band.scaled_w);
+        let rel_x1 = (left + width - margin_x).clamp(rel_x0, band.scaled_w);
+        let rel_y0 = (top - band.strip_y).clamp(0, band.scaled_h);
+        let rel_y1 = (top + height - band.strip_y).clamp(rel_y0, band.scaled_h);
+
+        let sx0 = band.src_rect.x + (rel_x0 as f32 / band.scale_x).floor() as i32;
+        let sx1 = band.src_rect.x + (rel_x1 as f32 / band.scale_x).ceil() as i32;
+        let sy0 = band.src_rect.y + (rel_y0 as f32 / band.scale_y).floor() as i32;
+        let sy1 = band.src_rect.y + (rel_y1 as f32 / band.scale_y).ceil() as i32;
+
+        let rect = Rect::new(
+            sx0.clamp(band.src_rect.x, band.src_rect.x2()),
+            sy0.clamp(band.src_rect.y, band.src_rect.y2()),
+            (sx1 - sx0).max(1).min(band.src_rect.w),
+            (sy1 - sy0).max(1).min(band.src_rect.h),
+        );
+        words.push(WordBox::new(rect, text.to_string(), conf));
+    }
+
+    words
+}
+
+fn run_tesseract_strip_tsv(pgm: &[u8], lang: &str) -> Result<String, String> {
+    let mut child = Command::new("tesseract")
+        .env("OMP_THREAD_LIMIT", "1")
+        .args(["stdin", "stdout", "-l", lang, "--psm", "6", "tsv"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to launch tesseract: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(pgm);
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("failed waiting for tesseract: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "tesseract failed ({}): {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn recognize_detected_lines_tesseract(
+    bgra: &[u8],
+    frame_w: usize,
+    frame_h: usize,
+    rects: &[Rect],
+    lang: &str,
+    min_conf: f32,
+) -> Result<Vec<WordBox>, String> {
+    let normalized: Vec<NormalizedLine> = rects
+        .iter()
+        .map(|&r| normalize_line_crop(bgra, frame_w, frame_h, r))
+        .collect();
+
+    let max_workers = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(6);
+    let num_strips = if normalized.len() < 8 {
+        1
+    } else {
+        (normalized.len() / 6).clamp(1, max_workers)
+    };
+
+    if num_strips == 1 {
+        let (pgm, bands) = pack_strip_pgm(&normalized);
+        let tsv = run_tesseract_strip_tsv(&pgm, lang)?;
+        return Ok(parse_strip_tsv(&tsv, &bands, min_conf));
+    }
+
+    let mut buckets: Vec<Vec<NormalizedLine>> = (0..num_strips).map(|_| Vec::new()).collect();
+    for (idx, line) in normalized.into_iter().enumerate() {
+        buckets[idx % num_strips].push(line);
+    }
+
+    thread::scope(|s| {
+        let mut handles = Vec::with_capacity(buckets.len());
+        for bucket in buckets {
+            if bucket.is_empty() {
+                continue;
+            }
+            handles.push(s.spawn(move || -> Result<Vec<WordBox>, String> {
+                let (pgm, bands) = pack_strip_pgm(&bucket);
+                let tsv = run_tesseract_strip_tsv(&pgm, lang)?;
+                Ok(parse_strip_tsv(&tsv, &bands, min_conf))
+            }));
+        }
+        let mut all_words = Vec::new();
+        for h in handles {
+            let mut part = h
+                .join()
+                .map_err(|_| "hybrid OCR worker thread panicked".to_string())??;
+            all_words.append(&mut part);
+        }
+        Ok(all_words)
+    })
 }
 
 // ---------------------------------------------------------------------------
