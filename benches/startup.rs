@@ -2,7 +2,7 @@
 //!
 //! Run directly via `cargo bench --bench startup` (uses MockBackend when `DISPLAY` is unset,
 //! and runs full live X11 + Drw + WindowManager stage benchmarks when `DISPLAY` is active),
-//! or via `make bench` / `scripts/bench_startup.py` which provisions a headless X11 server and
+//! or via `just bench` / `scripts/bench_startup.py` which provisions a headless X11 server and
 //! combines these stage timings with full cold-process end-to-end startup measurements.
 
 #![forbid(unsafe_code)]
@@ -294,7 +294,7 @@ fn main() {
             elapsed
         }));
     } else if !json_output {
-        eprintln!("Note: DISPLAY is not set; skipping live X11 stage benchmarks (run `make bench` for full suite).");
+        eprintln!("Note: DISPLAY is not set; skipping live X11 stage benchmarks (run `just bench` for full suite).");
     }
 
     if json_output {
