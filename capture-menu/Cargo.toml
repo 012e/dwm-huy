@@ -1,0 +1,24 @@
+[package]
+name = "capture-menu"
+version = "0.1.0"
+edition = "2024"
+description = "Minimal dwm-styled X11 capture tool with arrow annotation, OCR, and smart QR scanning"
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "capture-menu"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+dwm = { path = ".." }
+png = "0.18"
+rqrr = { version = "0.11", default-features = false }
+swash = "0.2"
+x11rb = { version = "0.14", features = ["xinerama"] }
+
+[dev-dependencies]
+qrcode = { version = "0.14", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
