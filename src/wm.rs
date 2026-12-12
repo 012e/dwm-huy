@@ -1873,6 +1873,7 @@ impl<B: X11Backend> WindowManager<B> {
         match act {
             Action::Spawn { cmd, is_dmenu } => {
                 let final_cmd = if is_dmenu {
+                    self.x11.ungrab_keyboard();
                     let num = self.mons.get(self.selmon).map_or(0, |m| m.num);
                     self.cfg.dmenu_cmd(num)
                 } else {

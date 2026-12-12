@@ -151,8 +151,13 @@ pub fn validate(config: &mut Config) -> CompResult<()> {
     // font
     if let Some(fonts) = CLAP_FLAGS.values_of("font") {
         let fallback = config.fontstrings.clone();
-        config.fontstrings = fonts.map(|f| f.to_string()).collect();
-        config.fontstrings.extend(fallback);
+        let mut merged = Vec::new();
+        for f in fonts.map(|f| f.to_string()).chain(fallback) {
+            if !merged.contains(&f) {
+                merged.push(f);
+            }
+        }
+        config.fontstrings = merged;
     }
 
     // colors
@@ -211,6 +216,9 @@ pub fn validate(config: &mut Config) -> CompResult<()> {
     }
     if CLAP_FLAGS.occurrences_of("no_winkey") >= 1 {
         config.grab_winkey = false;
+    }
+    if CLAP_FLAGS.occurrences_of("run") >= 1 {
+        config.run_mode = true;
     }
 
     // render_minheight

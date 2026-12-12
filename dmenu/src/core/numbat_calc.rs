@@ -24,6 +24,8 @@ const ECB_XML_URL: &str = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-d
 const RATES_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 
+const CUSTOM_PRELUDE_NBT: &str = "let k = 1000\n";
+
 const EXTRA_CURRENCIES_NBT: &str = r#"
 @name("Vietnamese dong")
 @aliases(vietnamese_dongs, dong, VND: short, vnd, ₫)
@@ -173,6 +175,11 @@ impl NumbatEvaluator {
             let mut ctx = Context::new(BuiltinModuleImporter::default());
             let mut settings = silent_settings();
             let _ = ctx.interpret_with_settings(&mut settings, "use prelude", CodeSource::Internal);
+            let _ = ctx.interpret_with_settings(
+                &mut settings,
+                CUSTOM_PRELUDE_NBT,
+                CodeSource::Internal,
+            );
             ctx
         })
     }
@@ -544,12 +551,21 @@ mod tests {
         assert_eq!(eval.eval("(10 + 5) * 3"), val("45"));
         assert_eq!(eval.eval("2^10"), val("1024"));
         assert_eq!(eval.eval("1000 * 1000"), val("1000000"));
+        assert_eq!(eval.eval("k"), val("1000"));
+        assert_eq!(eval.eval("10k"), val("10000"));
+        assert_eq!(eval.eval("1.5k"), val("1500"));
+        assert_eq!(eval.eval("10k + 5k"), val("15000"));
+        assert_eq!(eval.eval("10k * 2"), val("20000"));
     }
 
     #[test]
     fn evaluates_units_and_conversions() {
         let mut eval = NumbatEvaluator::new();
         assert_eq!(eval.eval("100 cm to m"), val("1 m"));
+        assert_eq!(eval.eval("10 km to m"), val("10000 m"));
+        assert_eq!(eval.eval("10km to m"), val("10000 m"));
+        assert_eq!(eval.eval("2 kg to g"), val("2000 g"));
+        assert_eq!(eval.eval("10 kB to B"), val("10000 B"));
         assert_eq!(eval.eval("1 hour to s"), val("3600 s"));
         assert_eq!(eval.eval("1024 MiB to GiB"), val("1 GiB"));
     }
@@ -647,6 +663,7 @@ mod tests {
         assert_eq!(eval.eval("2 CHF to VND"), val("50000 VND"));
         assert_eq!(eval.eval("2 chf to vnd"), val("50000 VND"));
         assert_eq!(eval.eval("50000 vnd to chf"), val("2 CHF"));
+        assert_eq!(eval.eval("50k vnd to chf"), val("2 CHF"));
         assert_eq!(eval.eval("50000 VND to CHF"), val("2 CHF"));
         assert_eq!(eval.eval("25000 ₫ to EUR"), val("1 €"));
 

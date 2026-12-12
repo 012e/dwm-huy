@@ -798,8 +798,10 @@ fn dmenu_spawn_run_loop_quit_and_cleanup() {
         },
         None,
     );
-    assert_eq!(wm.x11.spawned_cmds[0][0], "dmenu_run");
+    assert_eq!(wm.x11.ungrab_keyboard_count, 1);
+    assert_eq!(wm.x11.spawned_cmds[0][0], "dmenu");
     assert_eq!(wm.x11.spawned_cmds[0][2], "0");
+    assert!(wm.x11.spawned_cmds[0].iter().any(|a| a == "--run"));
 
     // Drive run_loop until Quit
     wm.x11.events.push_back(XEvent::Other {

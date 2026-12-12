@@ -137,6 +137,7 @@ pub struct MockBackend {
     pub warps: Vec<(Window, i32, i32)>,
     pub close_down_destroy_all_count: usize,
     pub replay_pointer_count: usize,
+    pub ungrab_keyboard_count: usize,
     pub drain_enter_count: usize,
     pub drw_size: (i32, i32),
 }
@@ -216,6 +217,7 @@ impl MockBackend {
             warps: Vec::new(),
             close_down_destroy_all_count: 0,
             replay_pointer_count: 0,
+            ungrab_keyboard_count: 0,
             drain_enter_count: 0,
             drw_size: (width, height),
         }
@@ -507,6 +509,10 @@ impl X11Backend for MockBackend {
 
     fn ungrab_key(&mut self, _keycode: u32, _modifiers: u32, _win: Window) {
         self.grabbed_keys.clear();
+    }
+
+    fn ungrab_keyboard(&mut self) {
+        self.ungrab_keyboard_count += 1;
     }
 
     fn get_keyboard_mapping(&mut self) -> (u32, u32, Vec<KeySym>) {

@@ -685,7 +685,9 @@ impl FontEngine {
     fn load_spec(&mut self, spec: &FontSpec) -> bool {
         // 1. Zero-fork direct filename lookup + mmap (~0.2 ms)
         if let Some((path, index, data)) = find_font_direct(spec) {
-            if self.load_bytes_for_path(path, index, data, spec.px_size) {
+            if self.loaded_files.contains(&(path.clone(), index))
+                || self.load_bytes_for_path(path, index, data, spec.px_size)
+            {
                 return true;
             }
         }
@@ -695,7 +697,9 @@ impl FontEngine {
         {
             let pat = fc_pattern_for_spec(spec);
             if let Some((path, index)) = fc_match_query(&pat) {
-                if self.load_path(&path, index, spec.px_size) {
+                if self.loaded_files.contains(&(path.clone(), index))
+                    || self.load_path(&path, index, spec.px_size)
+                {
                     return true;
                 }
             }
@@ -704,7 +708,7 @@ impl FontEngine {
         // 3. Lazy full `fontdb` scan fallback (handles non-standard names / Windows / no fc-match)
         self.ensure_fontdb();
         if let Some(id) = self.query_face(spec) {
-            return self.load_face(id, spec.px_size);
+            return self.loaded_ids.contains(&id) || self.load_face(id, spec.px_size);
         }
         false
     }
@@ -1091,5 +1095,24 @@ mod tests {
             score_filename_suffix("regular", Weight::NORMAL, Style::Normal)
                 < score_filename_suffix("bold", Weight::NORMAL, Style::Normal)
         );
+    }
+
+    #[test]
+    fn duplicate_font_spec_does_not_trigger_full_fontdb_scan() {
+        let first_spec = FontSpec::parse("Iosevka Nerd Font:size=20");
+        if find_font_direct(&first_spec).is_none() {
+            return;
+        }
+        let engine = FontEngine::new(&[
+            "Iosevka Nerd Font:size=20".to_owned(),
+            "Iosevka Nerd Font:size=20".to_owned(),
+            "Iosevka Nerd Font:size=14".to_owned(),
+        ])
+        .expect("font engine should load Iosevka Nerd Font");
+        assert!(
+            engine.db.is_none(),
+            "duplicate font specs must not fall through to full fontdb scan"
+        );
+        assert_eq!(engine.fonts.len(), 1);
     }
 }

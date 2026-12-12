@@ -1,0 +1,21 @@
+[package]
+name = "ocr-select"
+version = "0.1.0"
+edition = "2024"
+description = "Blazing-fast X11 fullscreen OCR overlay with interactive on-screen text selection"
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "ocr-select"
+path = "src/main.rs"
+
+[dependencies]
+dwm = { path = ".." }
+image = { version = "0.25", default-features = false }
+oar-ocr = { version = "0.11" }
+rustix = { version = "1", features = ["fs", "event", "pipe"] }
+swash = "0.2"
+x11rb = { version = "0.14" }
+
+[lints.rust]
+unsafe_code = "forbid"

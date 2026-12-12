@@ -12,10 +12,15 @@
 
 #![allow(non_upper_case_globals)]
 
+use std::collections::HashSet;
 use std::ffi::c_void;
+use std::fs;
 use std::io::{IsTerminal, Write};
 use std::mem::MaybeUninit;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::RawFd;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr;
 use std::sync::Arc;
@@ -26,9 +31,10 @@ use libc::{c_char, c_int, c_long, c_uint, c_ulong, setlocale, LC_CTYPE};
 use x11::xinerama::{XineramaQueryScreens, XineramaScreenInfo};
 use x11::xlib::*;
 
-use crate::core::config::{Config, RgbColor, Schemes::*};
+use crate::core::config::{replace_file, Config, RgbColor, Schemes::*};
 use crate::core::input::{Key, KeyEvent, Modifiers, PasteSource};
-use crate::core::layout::MonitorRect;
+use crate::core::item::Item;
+use crate::core::layout::{MonitorRect, TextMeasurer};
 use crate::core::menu::{MenuAction, MenuState};
 use crate::core::result::{CompResult, Die};
 use crate::platform::read_stdin_items;
@@ -184,23 +190,30 @@ impl X11Context {
         }
     }
 
+    fn try_grab_keyboard(&self, embed: Window) -> bool {
+        if embed != 0 {
+            return true;
+        }
+        let status = unsafe {
+            XGrabKeyboard(
+                self.dpy,
+                self.root,
+                True,
+                GrabModeAsync,
+                GrabModeAsync,
+                CurrentTime,
+            )
+        };
+        status == GrabSuccess
+    }
+
     fn grab_keyboard(&self, embed: Window) -> CompResult<()> {
         if embed != 0 {
             return Ok(());
         }
         let ts = Duration::from_millis(1);
         for _ in 0..1000 {
-            let status = unsafe {
-                XGrabKeyboard(
-                    self.dpy,
-                    self.root,
-                    True,
-                    GrabModeAsync,
-                    GrabModeAsync,
-                    CurrentTime,
-                )
-            };
-            if status == GrabSuccess {
+            if self.try_grab_keyboard(embed) {
                 return Ok(());
             }
             sleep(ts);
@@ -683,6 +696,202 @@ fn try_copy_with(prog: &str, args: &[&str], text: &str) -> Result<(), String> {
     }
 }
 
+fn default_path_cache_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("dmenu_run"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return Some(PathBuf::from(home).join(".cache").join("dmenu_run"));
+        }
+    }
+    None
+}
+
+fn is_path_cache_fresh(cache_path: &Path, path_env: &str) -> bool {
+    let cache_mtime = match fs::metadata(cache_path).and_then(|m| m.modified()) {
+        Ok(t) => t,
+        Err(_) => return false,
+    };
+    for raw_dir in path_env.split(':') {
+        let dir = if raw_dir.is_empty() { "." } else { raw_dir };
+        if let Ok(meta) = fs::metadata(dir) {
+            if meta.is_dir() {
+                if let Ok(dir_mtime) = meta.modified() {
+                    if dir_mtime > cache_mtime {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn write_path_cache(cache_path: &Path, names: &[String]) {
+    if let Some(parent) = cache_path.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let mut buf = String::with_capacity(names.iter().map(|s| s.len() + 1).sum());
+    for name in names {
+        buf.push_str(name);
+        buf.push('\n');
+    }
+    let tmp_name = format!(
+        "{}.tmp.{}",
+        cache_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("dmenu_run"),
+        std::process::id()
+    );
+    let tmp_path = cache_path.with_file_name(tmp_name);
+    if fs::write(&tmp_path, buf.as_bytes()).is_ok() {
+        let _ = replace_file(&tmp_path, cache_path);
+    }
+}
+
+fn discover_path_executables(path_env: &str, cache_path: Option<&Path>) -> Vec<String> {
+    if let Some(cache) = cache_path {
+        if is_path_cache_fresh(cache, path_env) {
+            if let Ok(raw) = fs::read_to_string(cache) {
+                if !raw.is_empty() {
+                    return raw
+                        .lines()
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                }
+            }
+        }
+    }
+
+    let mut seen_dirs = HashSet::new();
+    let mut names = Vec::with_capacity(2048);
+    for raw_dir in path_env.split(':') {
+        let dir = if raw_dir.is_empty() { "." } else { raw_dir };
+        if !seen_dirs.insert(dir) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if name.is_empty() || name.starts_with('.') {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                continue;
+            }
+            if ft.is_file() || ft.is_symlink() {
+                if let Ok(meta) = fs::metadata(entry.path()) {
+                    if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+                        names.push(name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    names.sort_unstable();
+    names.dedup();
+
+    if let Some(cache) = cache_path {
+        write_path_cache(cache, &names);
+    }
+
+    names
+}
+
+fn discover_path_items(
+    fonts: &mut FontEngine,
+    lrpad: i32,
+    measure_widths: bool,
+) -> Vec<Item> {
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    let cache_path = default_path_cache_path();
+    let names = discover_path_executables(&path_env, cache_path.as_deref());
+    let mut items = Vec::with_capacity(names.len());
+    for name in names {
+        let width = if measure_widths {
+            fonts.measure_text(&name) + lrpad
+        } else {
+            0
+        };
+        items.push(Item::normal(name, width));
+    }
+    items
+}
+
+fn is_simple_executable(cmdline: &str) -> bool {
+    !cmdline.is_empty()
+        && !cmdline.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '|' | '&'
+                        | ';'
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '$'
+                        | '`'
+                        | '\\'
+                        | '"'
+                        | '\''
+                        | '*'
+                        | '?'
+                        | '['
+                        | ']'
+                        | '#'
+                        | '~'
+                        | '='
+                        | '%'
+                        | '!'
+                        | '{'
+                        | '}'
+                )
+        })
+}
+
+fn spawn_command_detached(cmdline: &str) {
+    let trimmed = cmdline.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if is_simple_executable(trimmed)
+        && Command::new(trimmed)
+            .stdin(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .is_ok()
+    {
+        return;
+    }
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/bin/sh".to_owned());
+    let _ = Command::new(shell)
+        .arg("-c")
+        .arg(trimmed)
+        .stdin(Stdio::null())
+        .process_group(0)
+        .spawn();
+}
+
 pub fn run(config: Config) -> CompResult<()> {
     let mut x11 = X11Context::open()?;
     let parentwin = x11.root.max(config.embed);
@@ -702,27 +911,36 @@ pub fn run(config: Config) -> CompResult<()> {
         }));
     }
 
+    let run_mode = state.config.run_mode;
     let measure_widths = state.config.lines == 0;
-    let items = if state.config.nostdin {
-        x11.grab_keyboard(state.config.embed)?;
+    let keyboard_grabbed;
+    let items = if run_mode {
+        keyboard_grabbed = x11.try_grab_keyboard(state.config.embed);
+        discover_path_items(&mut fonts, state.lrpad, measure_widths)
+    } else if state.config.nostdin {
+        keyboard_grabbed = x11.try_grab_keyboard(state.config.embed);
         Vec::new()
     } else if state.config.fast && !std::io::stdin().is_terminal() {
-        x11.grab_keyboard(state.config.embed)?;
+        keyboard_grabbed = x11.try_grab_keyboard(state.config.embed);
         read_stdin_items(&mut fonts, state.lrpad, measure_widths)?
     } else {
         let items = read_stdin_items(&mut fonts, state.lrpad, measure_widths)?;
-        x11.grab_keyboard(state.config.embed)?;
+        keyboard_grabbed = x11.try_grab_keyboard(state.config.embed);
         items
     };
     state.set_items(items);
 
     #[cfg(target_os = "openbsd")]
     {
-        let promises = match (state.config.history_enabled, state.config.numbat_enabled) {
-            (true, true) => "stdio rpath wpath cpath proc exec inet dns",
-            (true, false) => "stdio rpath wpath cpath",
-            (false, true) => "stdio rpath wpath cpath proc exec inet dns",
-            (false, false) => "stdio rpath",
+        let promises = match (
+            state.config.history_enabled,
+            state.config.numbat_enabled,
+            run_mode,
+        ) {
+            (_, true, _) => "stdio rpath wpath cpath proc exec inet dns",
+            (_, false, true) => "stdio rpath wpath cpath proc exec",
+            (true, false, false) => "stdio rpath wpath cpath",
+            (false, false, false) => "stdio rpath",
         };
         pledge::pledge(promises, None)
             .map_err(|_| Die::Stderr("Could not pledge".to_owned()))?;
@@ -749,6 +967,10 @@ pub fn run(config: Config) -> CompResult<()> {
     let mut canvas = Canvas::new(win_w.max(1) as u32, win_h.max(1) as u32);
     render_menu(&mut state, &mut fonts, &mut canvas, false);
     x11.present(&canvas);
+
+    if !keyboard_grabbed {
+        x11.grab_keyboard(state.config.embed)?;
+    }
 
     let xfd = unsafe { XConnectionNumber(x11.dpy) };
     let mut ev: XEvent = unsafe { MaybeUninit::zeroed().assume_init() };
@@ -842,7 +1064,11 @@ pub fn run(config: Config) -> CompResult<()> {
                         }
                         MenuAction::SubmitText { text, exit } => {
                             state.record_frecency(&text);
-                            println!("{}", text);
+                            if run_mode {
+                                spawn_command_detached(&text);
+                            } else {
+                                println!("{}", text);
+                            }
                             if exit {
                                 break;
                             }
@@ -853,7 +1079,11 @@ pub fn run(config: Config) -> CompResult<()> {
                             exit,
                         } => {
                             state.record_frecency(&display);
-                            println!("{}", target);
+                            if run_mode {
+                                spawn_command_detached(&target);
+                            } else {
+                                println!("{}", target);
+                            }
                             if exit {
                                 break;
                             }
@@ -877,4 +1107,60 @@ pub fn run(config: Config) -> CompResult<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simple_executable_classification() {
+        assert!(is_simple_executable("firefox"));
+        assert!(is_simple_executable("/usr/bin/firefox"));
+        assert!(is_simple_executable("my-tool_2.0"));
+        assert!(!is_simple_executable(""));
+        assert!(!is_simple_executable("firefox https://example.com"));
+        assert!(!is_simple_executable("echo hi | xclip"));
+        assert!(!is_simple_executable("FOO=1 bar"));
+        assert!(!is_simple_executable("~/bin/app"));
+    }
+
+    #[test]
+    fn discovers_and_caches_path_executables() {
+        let base = std::env::temp_dir().join(format!(
+            "dmenu-path-discover-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let bin1 = base.join("bin1");
+        let bin2 = base.join("bin2");
+        fs::create_dir_all(&bin1).unwrap();
+        fs::create_dir_all(&bin2).unwrap();
+
+        let make_file = |path: &Path, mode: u32| {
+            fs::write(path, b"#!/bin/sh\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        make_file(&bin1.join("zeta"), 0o755);
+        make_file(&bin1.join("alpha"), 0o755);
+        make_file(&bin1.join("not_exec"), 0o644);
+        make_file(&bin1.join(".hidden_exec"), 0o755);
+        make_file(&bin2.join("beta"), 0o755);
+        make_file(&bin2.join("alpha"), 0o755); // duplicate across dirs
+
+        let path_env = format!("{}:{}", bin1.display(), bin2.display());
+        let cache_file = base.join("cache").join("dmenu_run");
+
+        let first = discover_path_executables(&path_env, Some(&cache_file));
+        assert_eq!(first, vec!["alpha", "beta", "zeta"]);
+        assert!(cache_file.exists());
+        assert!(is_path_cache_fresh(&cache_file, &path_env));
+
+        // Second call reads directly from cache
+        let second = discover_path_executables(&path_env, Some(&cache_file));
+        assert_eq!(second, vec!["alpha", "beta", "zeta"]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

@@ -164,3 +164,6 @@ args:
   - no_winkey:
       help: Disable global bare-Win key hook in Windows daemon mode
       long: no-winkey
+  - run:
+      help: Built-in launcher mode (discover cached $PATH executables and spawn selection directly)
+      long: run

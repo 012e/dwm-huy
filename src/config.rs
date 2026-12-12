@@ -182,12 +182,13 @@ impl Config {
         }
     }
 
-    /// Build `dmenu_run` argv for monitor `mon_num`.
+    /// Build `dmenu --run` argv for monitor `mon_num`.
     pub fn dmenu_cmd(&self, mon_num: i32) -> Vec<String> {
         vec![
-            "dmenu_run".to_string(),
+            "dmenu".to_string(),
             "-m".to_string(),
             mon_num.to_string(),
+            "--run".to_string(),
             "-fn".to_string(),
             self.dmenufont.clone(),
             "-nb".to_string(),

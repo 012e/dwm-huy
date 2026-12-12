@@ -864,6 +864,11 @@ impl X11Backend for X11rbBackend {
         );
     }
 
+    fn ungrab_keyboard(&mut self) {
+        let _ = self.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+        let _ = self.conn.flush();
+    }
+
     fn get_keyboard_mapping(&mut self) -> (u32, u32, Vec<KeySym>) {
         if self.kbd_keysyms.is_empty() {
             self.reload_keyboard_mapping();

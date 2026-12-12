@@ -443,6 +443,7 @@ pub trait X11Backend {
     fn ungrab_button(&mut self, button: u32, modifiers: u32, win: Window);
     fn grab_key(&mut self, keycode: u32, modifiers: u32, win: Window);
     fn ungrab_key(&mut self, keycode: u32, modifiers: u32, win: Window);
+    fn ungrab_keyboard(&mut self);
 
     // Keyboard & Focus
     fn get_keyboard_mapping(&mut self) -> (u32, u32, Vec<KeySym>);

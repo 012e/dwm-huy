@@ -168,9 +168,10 @@ fn config_default_parity() {
     assert_eq!(cfg.taglayouts[1], LayoutKind::Tile);
 
     let dmenu = cfg.dmenu_cmd(2);
-    assert_eq!(dmenu[0], "dmenu_run");
+    assert_eq!(dmenu[0], "dmenu");
     assert_eq!(dmenu[1], "-m");
     assert_eq!(dmenu[2], "2");
+    assert!(dmenu.iter().any(|a| a == "--run"));
 
     let mod_p = cfg
         .keys

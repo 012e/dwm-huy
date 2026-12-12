@@ -129,6 +129,9 @@ pub struct Config {
     pub daemon_mode: Option<bool>,
     /// Whether to install the global bare-Win key hook in Windows daemon mode.
     pub grab_winkey: bool,
+    /// Built-in launcher mode on Unix: discover cached `$PATH` executables and spawn the
+    /// selected command directly without `dmenu_run` / `dmenu_path` shell scripts.
+    pub run_mode: bool,
 }
 
 impl Config {
@@ -243,6 +246,9 @@ impl ConfigDefault {
     pub fn grab_winkey() -> bool {
         true
     }
+    pub fn run_mode() -> bool {
+        false
+    }
 }
 
 impl Default for Config {
@@ -274,6 +280,7 @@ impl Default for Config {
             numbat_enabled: ConfigDefault::numbat_enabled(),
             daemon_mode: None,
             grab_winkey: ConfigDefault::grab_winkey(),
+            run_mode: ConfigDefault::run_mode(),
         }
     }
 }
