@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-dwm = { path = ".." }
+dwm = { path = "../.." }
 png = "0.18"
 rqrr = { version = "0.11", default-features = false }
 swash = "0.2"

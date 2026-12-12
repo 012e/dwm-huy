@@ -33,8 +33,8 @@ name = "startup"
 harness = false
 
 [workspace]
-members = [".", "dmenu", "dmenu/stest", "ocr-select", "capture-menu", "tpop"]
-default-members = [".", "dmenu", "dmenu/stest", "ocr-select", "capture-menu", "tpop"]
+members = [".", "bin/dmenu", "bin/dmenu/stest", "bin/ocr-select", "bin/capture-menu", "bin/tpop"]
+default-members = [".", "bin/dmenu", "bin/dmenu/stest", "bin/ocr-select", "bin/capture-menu", "bin/tpop"]
 
 [profile.release]
 opt-level = 3

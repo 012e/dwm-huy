@@ -79,8 +79,8 @@ install: all
         target/release/capture-menu \
         target/release/ocr-select \
         target/release/tpop \
-        dmenu/sh/dmenu_path \
-        dmenu/sh/dmenu_run \
+        bin/dmenu/sh/dmenu_path \
+        bin/dmenu/sh/dmenu_run \
         bin/ghosttmux \
         bin/remapkey \
         bin/volume \
@@ -88,8 +88,8 @@ install: all
         {{ quote(bin_dir) }}/
     mkdir -p {{ quote(man_dir) }}
     sed "s/VERSION/{{ VERSION }}/g" < dwm.1 > {{ quote(man_dir + "/dwm.1") }}
-    sed "s/VERSION/{{ DMENU_VERSION }}/g" < dmenu/man/dmenu.1 > {{ quote(man_dir + "/dmenu.1") }}
-    sed "s/VERSION/{{ DMENU_VERSION }}/g" < dmenu/man/stest.1 > {{ quote(man_dir + "/stest.1") }}
+    sed "s/VERSION/{{ DMENU_VERSION }}/g" < bin/dmenu/man/dmenu.1 > {{ quote(man_dir + "/dmenu.1") }}
+    sed "s/VERSION/{{ DMENU_VERSION }}/g" < bin/dmenu/man/stest.1 > {{ quote(man_dir + "/stest.1") }}
     chmod 644 \
         {{ quote(man_dir + "/dwm.1") }} \
         {{ quote(man_dir + "/dmenu.1") }} \

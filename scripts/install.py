@@ -180,8 +180,8 @@ def main() -> int:
         (REPO_ROOT / "target" / "release" / "capture-menu", bin_dir / "capture-menu"),
         (REPO_ROOT / "target" / "release" / "ocr-select", bin_dir / "ocr-select"),
         (REPO_ROOT / "target" / "release" / "tpop", bin_dir / "tpop"),
-        (REPO_ROOT / "dmenu" / "sh" / "dmenu_path", bin_dir / "dmenu_path"),
-        (REPO_ROOT / "dmenu" / "sh" / "dmenu_run", bin_dir / "dmenu_run"),
+        (REPO_ROOT / "bin" / "dmenu" / "sh" / "dmenu_path", bin_dir / "dmenu_path"),
+        (REPO_ROOT / "bin" / "dmenu" / "sh" / "dmenu_run", bin_dir / "dmenu_run"),
         (REPO_ROOT / "bin" / "ghosttmux", bin_dir / "ghosttmux"),
         (REPO_ROOT / "bin" / "remapkey", bin_dir / "remapkey"),
         (REPO_ROOT / "bin" / "volume", bin_dir / "volume"),
@@ -198,8 +198,8 @@ def main() -> int:
         run_cmd(sudo_prefix + ["install", "-Dm755", str(src), str(dst)], dry_run=args.dry_run)
 
     install_manpage(REPO_ROOT / "dwm.1", man_dir / "dwm.1", args.version, man_dir, args.dry_run)
-    install_manpage(REPO_ROOT / "dmenu" / "man" / "dmenu.1", man_dir / "dmenu.1", args.dmenu_version, man_dir, args.dry_run)
-    install_manpage(REPO_ROOT / "dmenu" / "man" / "stest.1", man_dir / "stest.1", args.dmenu_version, man_dir, args.dry_run)
+    install_manpage(REPO_ROOT / "bin" / "dmenu" / "man" / "dmenu.1", man_dir / "dmenu.1", args.dmenu_version, man_dir, args.dry_run)
+    install_manpage(REPO_ROOT / "bin" / "dmenu" / "man" / "stest.1", man_dir / "stest.1", args.dmenu_version, man_dir, args.dry_run)
 
     if not args.destdir and autostart_target.exists():
         share_dir = autostart_link.parent

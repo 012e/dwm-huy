@@ -10,7 +10,7 @@ name = "ocr-select"
 path = "src/main.rs"
 
 [dependencies]
-dwm = { path = ".." }
+dwm = { path = "../.." }
 image = { version = "0.25", default-features = false }
 oar-ocr = { version = "0.11" }
 rustix = { version = "1", features = ["fs", "event", "pipe"] }
