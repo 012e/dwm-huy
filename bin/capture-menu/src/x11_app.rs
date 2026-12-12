@@ -1626,5 +1626,6 @@ fn send_notification(summary: &str, body: &str) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn();
 }
