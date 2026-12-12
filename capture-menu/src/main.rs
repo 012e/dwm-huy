@@ -4,6 +4,7 @@
 //! are detected).
 
 mod annotate;
+mod clipboard;
 mod qr;
 mod render;
 mod x11_app;
@@ -12,6 +13,7 @@ use std::env;
 use std::path::PathBuf;
 use std::process;
 
+use crate::clipboard::{CLIPBOARD_DAEMON_ARG, run_clipboard_daemon};
 use crate::x11_app::{AppOptions, run_app};
 
 const HELP: &str = "\
@@ -61,6 +63,7 @@ MULTI-QR OVERLAY CONTROLS (shown only when 2+ QR codes are on screen):
 
 enum CliCommand {
     Help,
+    ClipboardDaemon,
     Run(AppOptions),
 }
 
@@ -79,6 +82,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(CliCommand::Help),
+            CLIPBOARD_DAEMON_ARG => return Ok(CliCommand::ClipboardDaemon),
             "--screenshot" => opts.direct_screenshot = true,
             "--qr" => opts.direct_qr = true,
             "-fn" | "--font" => {
@@ -119,6 +123,12 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
 fn main() {
     match parse_args(env::args()) {
         Ok(CliCommand::Help) => print!("{HELP}"),
+        Ok(CliCommand::ClipboardDaemon) => {
+            if let Err(e) = run_clipboard_daemon() {
+                eprintln!("capture-menu: {e}");
+                process::exit(1);
+            }
+        }
         Ok(CliCommand::Run(opts)) => {
             if let Err(e) = run_app(opts) {
                 eprintln!("capture-menu: {e}");

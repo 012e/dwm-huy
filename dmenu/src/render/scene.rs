@@ -101,44 +101,37 @@ pub fn render_menu(
                     } else {
                         norm
                     };
-                    let (_, item_trunc) = fonts.draw_text(
-                        canvas,
-                        ox,
-                        oy + coord,
-                        state.w.max(0) as u32,
-                        state.bh,
-                        lpad,
-                        lpad,
-                        &item.text,
-                        scheme.fg,
-                        scheme.bg,
-                    );
-                    if item_trunc.is_none() {
-                        if let ItemKind::FishCompletion {
-                            description: Some(desc),
-                            ..
-                        } = &item.kind
-                        {
-                            let tok_w = fonts.measure_text(&item.text);
-                            let gap_w = fonts.measure_text("  ");
-                            let desc_x = ox + lpad as i32 + tok_w + gap_w;
-                            let desc_w = (ox + state.w - desc_x).max(0) as u32;
-                            if desc_w > lpad {
-                                let desc_weight = if abs_idx == curr { 70 } else { 50 };
-                                let desc_fg = scheme.fg.blend(scheme.bg, desc_weight);
-                                fonts.draw_text_overlay(
-                                    canvas,
-                                    desc_x,
-                                    oy + coord,
-                                    desc_w,
-                                    state.bh,
-                                    0,
-                                    lpad,
-                                    desc,
-                                    desc_fg,
-                                );
-                            }
-                        }
+                    if let ItemKind::FishCompletion {
+                        description: Some(desc),
+                        ..
+                    } = &item.kind
+                    {
+                        let desc_weight = if abs_idx == curr { 70 } else { 50 };
+                        let desc_fg = scheme.fg.blend(scheme.bg, desc_weight);
+                        fonts.draw_text_spans(
+                            canvas,
+                            ox,
+                            oy + coord,
+                            state.w.max(0) as u32,
+                            state.bh,
+                            lpad,
+                            lpad,
+                            &[(&item.text, scheme.fg), ("  ", desc_fg), (desc, desc_fg)],
+                            scheme.bg,
+                        );
+                    } else {
+                        fonts.draw_text(
+                            canvas,
+                            ox,
+                            oy + coord,
+                            state.w.max(0) as u32,
+                            state.bh,
+                            lpad,
+                            lpad,
+                            &item.text,
+                            scheme.fg,
+                            scheme.bg,
+                        );
                     }
                     coord += row_step;
                 }
@@ -255,47 +248,41 @@ pub fn render_menu(
         lpad
     };
 
-    let (_, truncated) = fonts.draw_text(
-        canvas,
-        ox + x,
-        oy,
-        input_box_w.max(0) as u32,
-        input_h,
-        input_lpad,
-        lpad,
-        &state.input,
-        norm.fg,
-        norm.bg,
-    );
+    let (_, truncated) = if state.ghost_suffix.is_empty() {
+        fonts.draw_text(
+            canvas,
+            ox + x,
+            oy,
+            input_box_w.max(0) as u32,
+            input_h,
+            input_lpad,
+            lpad,
+            &state.input,
+            norm.fg,
+            norm.bg,
+        )
+    } else {
+        let ghost_fg = norm.fg.blend(norm.bg, 45);
+        fonts.draw_text_spans(
+            canvas,
+            ox + x,
+            oy,
+            input_box_w.max(0) as u32,
+            input_h,
+            input_lpad,
+            lpad,
+            &[(&state.input, norm.fg), (&state.ghost_suffix, ghost_fg)],
+            norm.bg,
+        )
+    };
     let truncated_limit = truncated.map(|u| u + input_lpad as i32);
-
-    // Draw dimmed Fish-style ghost suggestion suffix after the typed input
-    if !state.ghost_suffix.is_empty() && truncated.is_none() {
-        let input_text_w = fonts.measure_text(&state.input);
-        let ghost_x = ox + x + input_lpad as i32 + input_text_w;
-        let ghost_w = (ox + x + input_box_w - ghost_x).max(0) as u32;
-        if ghost_w > lpad {
-            let ghost_fg = norm.fg.blend(norm.bg, 45);
-            fonts.draw_text_overlay(
-                canvas,
-                ghost_x,
-                oy,
-                ghost_w,
-                input_h,
-                0,
-                lpad,
-                &state.ghost_suffix,
-                ghost_fg,
-            );
-        }
-    }
 
     // Draw text cursor
     let before_cursor: String = state.input.graphemes(true).take(state.cursor).collect();
     let curpos = fonts.measure_text(&before_cursor) + input_lpad as i32
         - if input_lpad > 0 { 1 } else { 0 };
     if curpos < truncated_limit.unwrap_or(input_box_w - lpad as i32) {
-        let tallest = fonts.max_font_height();
+        let tallest = fonts.primary_font_height();
         let cy = oy + (input_h.saturating_sub(tallest)) as i32 / 2 + 2;
         let ch = tallest.saturating_sub(4).max(1);
         canvas.fill_rect(ox + x + curpos.max(0), cy, 2, ch, norm.fg);

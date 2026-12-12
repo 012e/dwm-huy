@@ -172,7 +172,7 @@ pub struct ConfigDefault;
 
 impl ConfigDefault {
     pub fn lines() -> u32 {
-        7
+        10
     }
     pub fn topbar() -> bool {
         true
@@ -181,7 +181,7 @@ impl ConfigDefault {
         true
     }
     pub fn window_width() -> WindowWidth {
-        WindowWidth::Percent(20)
+        WindowWidth::Percent(40)
     }
     pub fn border_width() -> u32 {
         3

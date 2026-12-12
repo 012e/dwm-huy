@@ -897,7 +897,7 @@ pub fn run(config: Config) -> CompResult<()> {
     let parentwin = x11.root.max(config.embed);
 
     let mut fonts = FontEngine::new(&config.fontstrings)?;
-    let font_h = fonts.max_font_height();
+    let font_h = fonts.primary_font_height();
     let mut state = MenuState::new(config, font_h);
 
     let wake_pipe = WakePipe::new();

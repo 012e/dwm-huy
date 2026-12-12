@@ -4,7 +4,6 @@
 //! - instant full-screen QR scanning with in-place multi-QR selection overlay
 
 use std::env;
-use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -24,8 +23,10 @@ use x11rb::wrapper::ConnectionExt as _;
 
 use crate::annotate::{
     ARROW_PALETTE, Arrow, DEFAULT_ARROW_THICKNESS, MAX_ARROW_THICKNESS, MIN_ARROW_THICKNESS,
-    encode_annotated_region_png, next_screenshot_path, resolve_save_dir, write_png_file,
+    encode_annotated_region_png, next_screenshot_path, render_annotated_region_rgba,
+    resolve_save_dir, write_png_file,
 };
+use crate::clipboard;
 use crate::qr::{QrCodeMatch, Rect, scan_bgra_qr};
 use crate::render::{
     EditorAction, OverlayCanvas, PickerAction, Theme, default_dwm_font, truncate_single_line,
@@ -420,7 +421,7 @@ fn run_screenshot_flow(
             }
             EditorOutcome::Reselect => continue,
             EditorOutcome::Copy { region, arrows } => {
-                let png_bytes = encode_annotated_region_png(
+                let (rw, rh, rgba) = render_annotated_region_rgba(
                     &canvas.base_bgra,
                     canvas.width,
                     canvas.height,
@@ -428,7 +429,7 @@ fn run_screenshot_flow(
                     &arrows,
                 )?;
                 overlay.close();
-                return finish_screenshot_copy(&png_bytes, region, arrows.len(), opts);
+                return finish_screenshot_copy(rw, rh, rgba, region, arrows.len(), opts);
             }
             EditorOutcome::Save { region, arrows } => {
                 let png_bytes = encode_annotated_region_png(
@@ -1269,12 +1270,14 @@ fn exec_command(cmd: &[String]) -> Result<(), String> {
 }
 
 fn finish_screenshot_copy(
-    png_bytes: &[u8],
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
     region: Rect,
     arrow_count: usize,
     opts: &AppOptions,
 ) -> Result<(), String> {
-    copy_png_to_clipboard(png_bytes)?;
+    clipboard::copy_image_rgba(width, height, rgba)?;
     let detail = match arrow_count {
         0 => format!("{}×{} PNG copied to clipboard", region.w, region.h),
         1 => format!(
@@ -1328,7 +1331,7 @@ fn finish_qr_copy(text: &str, opts: &AppOptions) -> Result<(), String> {
     if opts.print_stdout {
         println!("{text}");
     }
-    copy_to_clipboard(text, opts.copy_primary)?;
+    clipboard::copy_text(text, opts.copy_primary)?;
     if opts.notify {
         let preview = truncate_single_line(text, 120);
         let summary = format!("QR copied ({} chars)", text.chars().count());
@@ -1598,68 +1601,6 @@ fn blit_buffer(
         row_off += chunk_h;
     }
     Ok(())
-}
-
-pub fn copy_png_to_clipboard(png_bytes: &[u8]) -> Result<(), String> {
-    let mut child = Command::new("xclip")
-        .args(["-in", "-selection", "clipboard", "-t", "image/png"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("xclip (required for PNG clipboard copy): {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(png_bytes)
-            .map_err(|e| format!("xclip write: {e}"))?;
-    }
-    let status = child.wait().map_err(|e| format!("xclip wait: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("xclip exited with {status}"))
-    }
-}
-
-pub fn copy_to_clipboard(text: &str, copy_primary: bool) -> Result<(), String> {
-    let run_clip = |program: &str, args: &[&str]| -> Result<(), String> {
-        let mut child = Command::new(program)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("{program}: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(text.as_bytes())
-                .map_err(|e| format!("{program} write: {e}"))?;
-        }
-        let status = child
-            .wait()
-            .map_err(|e| format!("{program} wait: {e}"))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("{program} exited with {status}"))
-        }
-    };
-
-    if run_clip("xclip", &["-in", "-selection", "clipboard"]).is_ok() {
-        if copy_primary {
-            let _ = run_clip("xclip", &["-in", "-selection", "primary"]);
-        }
-        return Ok(());
-    }
-
-    if run_clip("xsel", &["--clipboard", "--input"]).is_ok() {
-        if copy_primary {
-            let _ = run_clip("xsel", &["--primary", "--input"]);
-        }
-        return Ok(());
-    }
-
-    Err("neither xclip nor xsel succeeded copying to clipboard".to_string())
 }
 
 fn send_notification(summary: &str, body: &str) {

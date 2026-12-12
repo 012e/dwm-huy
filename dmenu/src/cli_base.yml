@@ -21,7 +21,7 @@ args:
       help:  Places menu as a full-width top/bottom bar instead of centered
       long:  no-center
   - width:
-      help:  Window width when centered (percentage like 20% or pixels like 400)
+      help:  Window width when centered (percentage like 40% or pixels like 400)
       short: W
       long:  width
       takes_value: true

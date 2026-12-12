@@ -10,6 +10,7 @@ name = "capture-menu"
 path = "src/main.rs"
 
 [dependencies]
+arboard = { version = "3", default-features = false, features = ["image-data"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 dwm = { path = ".." }
 png = "0.18"

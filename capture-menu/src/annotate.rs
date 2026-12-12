@@ -280,15 +280,14 @@ pub fn draw_arrow_bgra(buf: &mut [u8], width: i32, height: i32, arrow: Arrow, cl
     }
 }
 
-/// Crop `region` from `base_bgra`, render all `arrows` cleanly onto the cropped pixels, and
-/// encode the result as an RGB PNG byte stream.
-pub fn encode_annotated_region_png(
+/// Crop `region` from `base_bgra` and render all `arrows` onto a tightly packed BGRA buffer.
+fn render_annotated_region_bgra(
     base_bgra: &[u8],
     screen_w: usize,
     screen_h: usize,
     region: Rect,
     arrows: &[Arrow],
-) -> Result<Vec<u8>, String> {
+) -> Result<(usize, usize, Vec<u8>), String> {
     let r = region.clamp(screen_w as i32, screen_h as i32);
     if r.is_empty() {
         return Err("cannot export empty screenshot region".to_string());
@@ -316,6 +315,39 @@ pub fn encode_annotated_region_png(
             local_clip,
         );
     }
+
+    Ok((rw, rh, crop_bgra))
+}
+
+/// Crop `region` from `base_bgra`, render all `arrows`, and return tightly packed RGBA pixels
+/// (opaque alpha `0xFF`) ready for native clipboard transfer via `arboard::ImageData`.
+pub fn render_annotated_region_rgba(
+    base_bgra: &[u8],
+    screen_w: usize,
+    screen_h: usize,
+    region: Rect,
+    arrows: &[Arrow],
+) -> Result<(usize, usize, Vec<u8>), String> {
+    let (rw, rh, mut buf) =
+        render_annotated_region_bgra(base_bgra, screen_w, screen_h, region, arrows)?;
+    for px in buf.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+        px[3] = 0xFF;
+    }
+    Ok((rw, rh, buf))
+}
+
+/// Crop `region` from `base_bgra`, render all `arrows` cleanly onto the cropped pixels, and
+/// encode the result as an RGB PNG byte stream.
+pub fn encode_annotated_region_png(
+    base_bgra: &[u8],
+    screen_w: usize,
+    screen_h: usize,
+    region: Rect,
+    arrows: &[Arrow],
+) -> Result<Vec<u8>, String> {
+    let (rw, rh, crop_bgra) =
+        render_annotated_region_bgra(base_bgra, screen_w, screen_h, region, arrows)?;
 
     // Convert BGRA -> tightly packed RGB for compact, universally compatible PNG output.
     let mut rgb = Vec::with_capacity(rw * rh * 3);

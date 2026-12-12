@@ -861,6 +861,12 @@ impl FontEngine {
         true
     }
 
+    /// Height of the primary configured font (stable even when fallback fonts are lazily loaded).
+    pub fn primary_font_height(&self) -> u32 {
+        self.fonts.first().map(|f| f.height).unwrap_or(16)
+    }
+
+    #[allow(dead_code)]
     pub fn max_font_height(&self) -> u32 {
         self.fonts.iter().map(|f| f.height).max().unwrap_or(16)
     }
@@ -952,13 +958,16 @@ impl FontEngine {
         fg: RgbColor,
         bg: RgbColor,
     ) -> (i32, Option<i32>) {
-        self.draw_text_inner(canvas, x, y, w, h, lpad, rpad, text, fg, Some(bg))
+        self.draw_text_spans(canvas, x, y, w, h, lpad, rpad, &[(text, fg)], bg)
     }
 
-    /// Draw `text` over an already-filled background (no background clear), clipping cleanly to
-    /// `[x, x + w) x [y, y + h)` with automatic `...` truncation when it overflows.
+    /// Draw multiple colored text spans in a single continuous floating-point `pen_x` pass so
+    /// adjacent spans (e.g. typed input + dimmed ghost suffix, or completion token + description)
+    /// never jitter by fractional-advance rounding between spans.
+    ///
+    /// Returns `(end_x, first_span_truncated_width_before_ellipsis)`.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_text_overlay(
+    pub fn draw_text_spans(
         &mut self,
         canvas: &mut Canvas,
         x: i32,
@@ -967,60 +976,52 @@ impl FontEngine {
         h: u32,
         lpad: u32,
         rpad: u32,
-        text: &str,
-        fg: RgbColor,
+        spans: &[(&str, RgbColor)],
+        bg: RgbColor,
     ) -> (i32, Option<i32>) {
-        self.draw_text_inner(canvas, x, y, w, h, lpad, rpad, text, fg, None)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_text_inner(
-        &mut self,
-        canvas: &mut Canvas,
-        x: i32,
-        y: i32,
-        w: u32,
-        h: u32,
-        lpad: u32,
-        rpad: u32,
-        text: &str,
-        fg: RgbColor,
-        bg: Option<RgbColor>,
-    ) -> (i32, Option<i32>) {
-        if let Some(bg) = bg {
-            canvas.fill_rect(x, y, w, h, bg);
-        }
-        if text.is_empty() || w == 0 || h == 0 {
+        canvas.fill_rect(x, y, w, h, bg);
+        if w == 0 || h == 0 || spans.iter().all(|(s, _)| s.is_empty()) {
             return (x + w as i32, None);
         }
 
         let start_x = x + lpad as i32;
         let avail_w = w.saturating_sub(lpad).saturating_sub(rpad) as f32;
 
-        // Collect resolved glyph runs.
-        let mut glyphs: Vec<(usize, u16, f32)> = Vec::with_capacity(text.len());
+        // Collect resolved glyph runs across all spans with their foreground colors.
+        let total_chars: usize = spans.iter().map(|(s, _)| s.len()).sum();
+        let mut glyphs: Vec<(usize, u16, f32, RgbColor)> = Vec::with_capacity(total_chars);
         let mut total_w = 0.0f32;
-        for ch in text.chars() {
-            let g = self.resolve_cp(ch as u32);
-            total_w += g.2;
-            glyphs.push(g);
+        let mut first_span_len = 0usize;
+        for (span_idx, &(text, fg)) in spans.iter().enumerate() {
+            for ch in text.chars() {
+                let (font_idx, gid, adv) = self.resolve_cp(ch as u32);
+                total_w += adv;
+                glyphs.push((font_idx, gid, adv, fg));
+            }
+            if span_idx == 0 {
+                first_span_len = glyphs.len();
+            }
         }
 
-        let mut truncated_prefix_w: Option<i32> = None;
+        let mut first_span_truncated_w: Option<i32> = None;
         if total_w > avail_w && avail_w > 0.0 {
             let dot = self.resolve_cp('.' as u32);
             let elip_w = dot.2 * 3.0;
             let mut prefix_w = total_w;
+            let mut elip_fg = glyphs.last().map(|g| g.3).unwrap_or(spans[0].1);
             while !glyphs.is_empty() && prefix_w + elip_w > avail_w {
                 if let Some(popped) = glyphs.pop() {
                     prefix_w -= popped.2;
+                    elip_fg = popped.3;
                 }
             }
-            truncated_prefix_w = Some(prefix_w.round() as i32);
+            if glyphs.len() < first_span_len {
+                first_span_truncated_w = Some(prefix_w.round() as i32);
+            }
             if elip_w <= avail_w {
-                glyphs.push(dot);
-                glyphs.push(dot);
-                glyphs.push(dot);
+                glyphs.push((dot.0, dot.1, dot.2, elip_fg));
+                glyphs.push((dot.0, dot.1, dot.2, elip_fg));
+                glyphs.push((dot.0, dot.1, dot.2, elip_fg));
             }
         }
 
@@ -1029,12 +1030,13 @@ impl FontEngine {
         let clip_x1 = x + w as i32;
         let clip_y1 = y + h as i32;
 
-        let mut pen_x = start_x as f32;
-        for (font_idx, gid, adv) in glyphs {
-            let font_h = self.fonts[font_idx].height as i32;
-            let ascent = self.fonts[font_idx].ascent;
-            let baseline_y = y + (h as i32 - font_h) / 2 + ascent;
+        // Use the primary font's vertical metrics so fallback glyphs stay on the same baseline.
+        let primary_h = self.fonts[0].height as i32;
+        let primary_ascent = self.fonts[0].ascent;
+        let baseline_y = y + (h as i32 - primary_h) / 2 + primary_ascent;
 
+        let mut pen_x = start_x as f32;
+        for (font_idx, gid, adv, fg) in glyphs {
             if let Some(img) = self.fonts[font_idx].render_glyph(&mut self.scale_ctx, gid) {
                 let gx = pen_x.round() as i32 + img.placement.left;
                 let gy = baseline_y - img.placement.top;
@@ -1052,7 +1054,6 @@ impl FontEngine {
                         );
                     }
                     Content::SubpixelMask => {
-                        // Convert RGB subpixel mask to average alpha coverage.
                         let alpha: Vec<u8> = img
                             .data
                             .chunks_exact(3)
@@ -1067,7 +1068,7 @@ impl FontEngine {
             pen_x += adv;
         }
 
-        (x + w as i32, truncated_prefix_w)
+        (x + w as i32, first_span_truncated_w)
     }
 }
 
@@ -1082,7 +1083,7 @@ impl TextMeasurer for FontEngine {
     }
 
     fn font_height(&self) -> u32 {
-        self.max_font_height()
+        self.primary_font_height()
     }
 }
 
@@ -1151,5 +1152,26 @@ mod tests {
             "duplicate font specs must not fall through to full fontdb scan"
         );
         assert_eq!(engine.fonts.len(), 1);
+    }
+
+    #[test]
+    fn draw_text_spans_keeps_glyph_positions_identical_across_split_points() {
+        let mut engine = FontEngine::new(&["monospace:size=20".to_owned()])
+            .expect("should load monospace font");
+        let fg = RgbColor::new(0xee, 0xee, 0xee);
+        let bg = RgbColor::new(0x22, 0x22, 0x22);
+
+        let mut c1 = Canvas::new(400, 48);
+        let mut c2 = Canvas::new(400, 48);
+        let mut c3 = Canvas::new(400, 48);
+
+        // Drawing the same string split at different input/ghost boundaries with identical color
+        // must produce pixel-for-pixel identical output (zero fractional-advance jitter).
+        engine.draw_text_spans(&mut c1, 0, 0, 400, 48, 5, 5, &[("f", fg), ("irefox --private", fg)], bg);
+        engine.draw_text_spans(&mut c2, 0, 0, 400, 48, 5, 5, &[("fi", fg), ("refox --private", fg)], bg);
+        engine.draw_text_spans(&mut c3, 0, 0, 400, 48, 5, 5, &[("firefox", fg), (" --private", fg)], bg);
+
+        assert_eq!(c1.pixels(), c2.pixels());
+        assert_eq!(c2.pixels(), c3.pixels());
     }
 }

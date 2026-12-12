@@ -469,7 +469,7 @@ impl WinRuntime {
         }
 
         let mon = detect_monitor(self.state.config.mon);
-        let font_h = self.fonts.max_font_height();
+        let font_h = self.fonts.primary_font_height();
         let (x, y, inner_w, inner_h, bw) = self.state.configure_geometry(mon, font_h, false);
         let outer_w = inner_w + (2 * bw) as i32;
         let outer_h = inner_h + (2 * bw) as i32;
@@ -851,7 +851,7 @@ pub fn run(config: Config) -> CompResult<()> {
     };
 
     let mut fonts = FontEngine::new(&config.fontstrings)?;
-    let font_h = fonts.max_font_height();
+    let font_h = fonts.primary_font_height();
     let mut state = MenuState::new(config, font_h);
 
     let initial_items = if state.config.nostdin {
