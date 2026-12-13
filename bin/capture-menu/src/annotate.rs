@@ -1,12 +1,12 @@
 //! Pure-Rust anti-aliased arrow pointer annotations and PNG region export.
 
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::Local;
-
-use crate::qr::Rect;
+use x11_overlay::geom::Rect;
 
 /// Minimum pointer drag distance (in pixels) to commit an arrow annotation.
 pub const MIN_ARROW_LEN_PX: i32 = 6;
@@ -398,23 +398,43 @@ pub fn resolve_save_dir(override_dir: Option<&Path>) -> PathBuf {
     PathBuf::from(".")
 }
 
-/// Generate a collision-free timestamped PNG path inside `dir`.
-pub fn next_screenshot_path(dir: &Path) -> PathBuf {
-    let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let base = dir.join(format!("screenshot-{stamp}.png"));
-    if !base.exists() {
-        return base;
+/// Atomically create a collision-free timestamped PNG file inside `dir` using
+/// `OpenOptions::create_new(true)` and write `png_bytes` to it.
+pub fn save_unique_screenshot(dir: &Path, png_bytes: &[u8]) -> Result<PathBuf, String> {
+    if !dir.as_os_str().is_empty() {
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("failed to create directory '{}': {e}", dir.display()))?;
     }
-    for n in 1..=999 {
-        let cand = dir.join(format!("screenshot-{stamp}-{n}.png"));
-        if !cand.exists() {
-            return cand;
+    let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+    for suffix in 0..=999usize {
+        let name = if suffix == 0 {
+            format!("screenshot-{stamp}.png")
+        } else {
+            format!("screenshot-{stamp}-{suffix}.png")
+        };
+        let cand = dir.join(name);
+        match OpenOptions::new().write(true).create_new(true).open(&cand) {
+            Ok(mut file) => {
+                file.write_all(png_bytes)
+                    .map_err(|e| format!("failed to save screenshot '{}': {e}", cand.display()))?;
+                return Ok(cand);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to create screenshot '{}': {e}",
+                    cand.display()
+                ));
+            }
         }
     }
-    base
+    Err(format!(
+        "failed to allocate unique screenshot filename in '{}' after 1000 attempts",
+        dir.display()
+    ))
 }
 
-/// Write PNG bytes to `path`, creating parent directories if needed.
+/// Write PNG bytes to an explicit `path`, creating parent directories if needed.
 pub fn write_png_file(path: &Path, png_bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -506,5 +526,17 @@ mod tests {
     fn short_click_is_not_a_valid_arrow() {
         assert!(!Arrow::new((10, 10), (12, 13), ARROW_PALETTE[0], 4).is_valid());
         assert!(Arrow::new((10, 10), (20, 10), ARROW_PALETTE[0], 4).is_valid());
+    }
+
+    #[test]
+    fn save_unique_screenshot_never_overwrites_existing_files() {
+        let dir = env::temp_dir().join(format!("capture-menu-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let p1 = save_unique_screenshot(&dir, b"first").unwrap();
+        let p2 = save_unique_screenshot(&dir, b"second").unwrap();
+        assert_ne!(p1, p2);
+        assert_eq!(fs::read(&p1).unwrap(), b"first");
+        assert_eq!(fs::read(&p2).unwrap(), b"second");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -54,10 +54,7 @@ pub fn compute_vertical_layout(
 }
 
 pub fn compute_window_geometry(
-    mon_x: i32,
-    mon_y: i32,
-    mon_w: i32,
-    mon_h: i32,
+    mon: MonitorRect,
     total_h: i32,
     center: bool,
     topbar: bool,
@@ -66,24 +63,24 @@ pub fn compute_window_geometry(
 ) -> (i32, i32, i32, u32) {
     if center {
         let desired_w = match width_spec {
-            WindowWidth::Percent(pct) => ((mon_w as i64 * pct as i64) / 100) as i32,
+            WindowWidth::Percent(pct) => ((mon.w as i64 * pct as i64) / 100) as i32,
             WindowWidth::Pixels(px) => px as i32,
         };
-        let max_inner_w = (mon_w - 2 * border_width as i32).max(1);
+        let max_inner_w = (mon.w - 2 * border_width as i32).max(1);
         let w = desired_w.max(1).min(max_inner_w);
         let bw = border_width as i32;
-        let x = mon_x + ((mon_w - w - 2 * bw) / 2).max(0);
-        let y = mon_y + ((mon_h - total_h - 2 * bw) / 2).max(0);
+        let x = mon.x + ((mon.w - w - 2 * bw) / 2).max(0);
+        let y = mon.y + ((mon.h - total_h - 2 * bw) / 2).max(0);
         (x, y, w, border_width)
     } else {
         let bw = border_width as i32;
-        let w = (mon_w - 2 * bw).max(1);
-        let x = mon_x;
-        let y = mon_y
+        let w = (mon.w - 2 * bw).max(1);
+        let x = mon.x;
+        let y = mon.y
             + if topbar {
                 0
             } else {
-                (mon_h - total_h - 2 * bw).max(0)
+                (mon.h - total_h - 2 * bw).max(0)
             };
         (x, y, w, border_width)
     }
@@ -114,10 +111,7 @@ mod tests {
     #[test]
     fn centered_geometry_matches_rofi_20_percent() {
         let (x, y, w, bw) = compute_window_geometry(
-            0,
-            0,
-            1920,
-            1080,
+            MonitorRect::new(0, 0, 1920, 1080),
             320,
             true,
             true,
@@ -133,10 +127,7 @@ mod tests {
     #[test]
     fn centered_geometry_respects_monitor_origin_and_pixels() {
         let (x, y, w, bw) = compute_window_geometry(
-            1920,
-            0,
-            2560,
-            1440,
+            MonitorRect::new(1920, 0, 2560, 1440),
             300,
             true,
             true,

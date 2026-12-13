@@ -8,6 +8,8 @@
 from pathlib import Path
 import sys
 
+from _patch_util import patch_text_file
+
 
 TARGET = 'try {\n  Install-Binary "$Args"\n} catch {'
 
@@ -44,20 +46,10 @@ REPLACEMENT = '''try {
 
 
 def patch_installer(path: Path) -> None:
-    raw = path.read_bytes()
-    eol = "\r\n" if b"\r\n" in raw else "\n"
-    text = raw.decode("utf-8").replace("\r\n", "\n")
-
-    count = text.count(TARGET)
-    if count != 1:
-        raise SystemExit(
-            f"Expected exactly 1 occurrence of Install-Binary handler in {path}, found {count}"
-        )
-
-    patched = text.replace(TARGET, REPLACEMENT, 1)
-    if eol == "\r\n":
-        patched = patched.replace("\n", "\r\n")
-    path.write_bytes(patched.encode("utf-8"))
+    patch_text_file(
+        path,
+        [(TARGET, REPLACEMENT, 1, "Install-Binary handler")],
+    )
 
 
 def main() -> int:

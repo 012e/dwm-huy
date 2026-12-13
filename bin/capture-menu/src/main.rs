@@ -4,7 +4,6 @@
 //! are detected).
 
 mod annotate;
-mod clipboard;
 mod qr;
 mod render;
 mod x11_app;
@@ -13,8 +12,8 @@ use std::env;
 use std::path::PathBuf;
 use std::process;
 
-use crate::clipboard::{CLIPBOARD_DAEMON_ARG, run_clipboard_daemon};
 use crate::x11_app::{AppOptions, run_app};
+use x11_overlay::clipboard::{CLIPBOARD_DAEMON_ARG, run_clipboard_daemon};
 
 const HELP: &str = "\
 capture-menu - minimal X11 capture tool with arrow annotation, OCR, and QR scanning

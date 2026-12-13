@@ -183,7 +183,8 @@ fn main() {
 
         results.push(run_bench("drw_create", warmup, iters, || {
             let t0 = Instant::now();
-            let drw = Drw::create(Arc::clone(&shared_conn), screen_num, root, sw, sh);
+            let drw = Drw::create(Arc::clone(&shared_conn), screen_num, root, sw, sh)
+                .expect("create drw");
             let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
             black_box(&drw);
             drop(drw);
@@ -191,7 +192,8 @@ fn main() {
         }));
 
         results.push(run_bench("fontset_create_default", warmup, iters, || {
-            let mut drw = Drw::create(Arc::clone(&shared_conn), screen_num, root, sw, sh);
+            let mut drw = Drw::create(Arc::clone(&shared_conn), screen_num, root, sw, sh)
+                .expect("create drw");
             let t0 = Instant::now();
             let count = drw.fontset_create(&default_cfg.fonts);
             let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
@@ -210,7 +212,8 @@ fn main() {
             warmup,
             iters,
             || {
-                let mut drw = Drw::create(Arc::clone(&shared_conn), screen_num, root, sw, sh);
+                let mut drw = Drw::create(Arc::clone(&shared_conn), screen_num, root, sw, sh)
+                    .expect("create drw");
                 let t0 = Instant::now();
                 let count = drw.fontset_create(&missing_fonts);
                 let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
@@ -222,7 +225,8 @@ fn main() {
         ));
 
         results.push(run_bench("first_bar_text_ascii", warmup, iters, || {
-            let mut drw = Drw::create(Arc::clone(&shared_conn), screen_num, root, sw, sh);
+            let mut drw = Drw::create(Arc::clone(&shared_conn), screen_num, root, sw, sh)
+                .expect("create drw");
             let count = drw.fontset_create(&default_cfg.fonts);
             assert!(count > 0);
             let scm = drw
@@ -247,7 +251,8 @@ fn main() {
         }));
 
         results.push(run_bench("first_fallback_emoji_cjk", warmup, iters, || {
-            let mut drw = Drw::create(Arc::clone(&shared_conn), screen_num, root, sw, sh);
+            let mut drw = Drw::create(Arc::clone(&shared_conn), screen_num, root, sw, sh)
+                .expect("create drw");
             let count = drw.fontset_create(&default_cfg.fonts);
             assert!(count > 0);
             let t0 = Instant::now();

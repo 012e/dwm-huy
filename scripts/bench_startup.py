@@ -14,73 +14,29 @@ Supports --save <path.json> and --compare <baseline.json> for reproducible befor
 
 import argparse
 import ctypes
-import glob
 import json
 import math
 import os
 from pathlib import Path
-import shutil
+import select
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
 
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
-
-
-def resolve_cargo() -> str:
-    env_cargo = os.environ.get("CARGO")
-    if env_cargo:
-        return env_cargo
-    found = shutil.which("cargo")
-    if found:
-        return found
-    candidate = Path.home() / ".cargo" / "bin" / "cargo"
-    if candidate.exists():
-        return str(candidate)
-    raise FileNotFoundError(f"Could not find 'cargo' on PATH or at {candidate}.")
+from _x11_util import (
+    REPO_ROOT,
+    XEventPad,
+    load_libx11,
+    pick_free_display,
+    resolve_cargo,
+    start_headless_xserver,
+    terminate_procs,
+)
 
 
-def pick_free_display(start: int = 121, end: int = 150) -> str:
-    for n in range(start, end + 1):
-        sock = Path(f"/tmp/.X11-unix/X{n}")
-        lock = Path(f"/tmp/.X{n}-lock")
-        if not sock.exists() and not lock.exists():
-            return f":{n}"
-    raise RuntimeError(f"No free X11 display found in :{start}..:{end}")
-
-
-def wait_for_x11_display(display_name: str, timeout: float = 5.0) -> None:
-    libX11 = ctypes.CDLL("libX11.so.6")
-    libX11.XOpenDisplay.restype = ctypes.c_void_p
-    libX11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-    libX11.XCloseDisplay.argtypes = [ctypes.c_void_p]
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        dpy = libX11.XOpenDisplay(display_name.encode("utf-8"))
-        if dpy:
-            libX11.XCloseDisplay(dpy)
-            return
-        time.sleep(0.03)
-    raise TimeoutError(f"X11 display {display_name} did not become ready within {timeout}s")
-
-
-def terminate_procs(procs: list[subprocess.Popen]) -> None:
-    for p in procs:
-        if p.poll() is None:
-            p.terminate()
-    for p in procs:
-        if p.poll() is None:
-            try:
-                p.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait()
-
-
-def compute_stats(samples: list[float]) -> dict[str, float]:
+def compute_stats(samples: list[float], unit: str = "ms") -> dict[str, float | int]:
     s = sorted(samples)
     n = len(s)
 
@@ -98,12 +54,12 @@ def compute_stats(samples: list[float]) -> dict[str, float]:
     mean = sum(s) / n
     stddev = statistics.pstdev(s) if n > 1 else 0.0
     return {
-        "min_ms": round(s[0], 4),
-        "p50_ms": round(pct(0.50), 4),
-        "mean_ms": round(mean, 4),
-        "p95_ms": round(pct(0.95), 4),
-        "max_ms": round(s[-1], 4),
-        "stddev_ms": round(stddev, 4),
+        f"min_{unit}": round(s[0], 4),
+        f"p50_{unit}": round(pct(0.50), 4),
+        f"mean_{unit}": round(mean, 4),
+        f"p95_{unit}": round(pct(0.95), 4),
+        f"max_{unit}": round(s[-1], 4),
+        f"stddev_{unit}": round(stddev, 4),
         "iters": n,
     }
 
@@ -120,77 +76,21 @@ def read_vm_hwm_kb(pid: int) -> float | None:
     return None
 
 
-def load_x11_observer():
-    libX11 = ctypes.CDLL("libX11.so.6")
-
-    class XPropertyEvent(ctypes.Structure):
-        _fields_ = [
-            ("type", ctypes.c_int),
-            ("serial", ctypes.c_ulong),
-            ("send_event", ctypes.c_int),
-            ("display", ctypes.c_void_p),
-            ("window", ctypes.c_ulong),
-            ("atom", ctypes.c_ulong),
-            ("time", ctypes.c_ulong),
-            ("state", ctypes.c_int),
-        ]
-
-    class XMapEvent(ctypes.Structure):
-        _fields_ = [
-            ("type", ctypes.c_int),
-            ("serial", ctypes.c_ulong),
-            ("send_event", ctypes.c_int),
-            ("display", ctypes.c_void_p),
-            ("event", ctypes.c_ulong),
-            ("window", ctypes.c_ulong),
-            ("override_redirect", ctypes.c_int),
-        ]
-
-    class XEventPad(ctypes.Union):
-        _fields_ = [
-            ("type", ctypes.c_int),
-            ("xproperty", XPropertyEvent),
-            ("xmap", XMapEvent),
-            ("pad", ctypes.c_long * 24),
-        ]
-
-    libX11.XOpenDisplay.restype = ctypes.c_void_p
-    libX11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-    libX11.XCloseDisplay.argtypes = [ctypes.c_void_p]
-    libX11.XDefaultRootWindow.restype = ctypes.c_ulong
-    libX11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
-    libX11.XInternAtom.restype = ctypes.c_ulong
-    libX11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
-    libX11.XSelectInput.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_long]
-    libX11.XCreateSimpleWindow.restype = ctypes.c_ulong
-    libX11.XCreateSimpleWindow.argtypes = [
-        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
-        ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_ulong,
-    ]
-    libX11.XMapWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-    libX11.XDestroyWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-    libX11.XDeleteProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong]
-    libX11.XFlush.argtypes = [ctypes.c_void_p]
-    libX11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
-    libX11.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.POINTER(XEventPad)]
-    libX11.XGetSelectionOwner.restype = ctypes.c_ulong
-    libX11.XGetSelectionOwner.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-    return libX11, XEventPad
-
-
 def run_e2e_startup_benchmark(
     dwm_bin: Path,
     display_name: str,
     warmup: int,
     iters: int,
-) -> dict[str, dict[str, float]]:
-    libX11, XEventPad = load_x11_observer()
+    iter_timeout: float = 10.0,
+) -> dict[str, dict[str, float | int]]:
+    libX11 = load_libx11()
     dpy = libX11.XOpenDisplay(display_name.encode("utf-8"))
     if not dpy:
         raise RuntimeError(f"Failed to open display {display_name}")
 
     try:
         root = libX11.XDefaultRootWindow(dpy)
+        x11_fd = libX11.XConnectionNumber(dpy)
         net_wm_check = libX11.XInternAtom(dpy, b"_NET_SUPPORTING_WM_CHECK", 0)
         net_active = libX11.XInternAtom(dpy, b"_NET_ACTIVE_WINDOW", 0)
         net_tray = libX11.XInternAtom(dpy, b"_NET_SYSTEM_TRAY_S0", 0)
@@ -227,48 +127,67 @@ def run_e2e_startup_benchmark(
 
             t_ewmh_ns: int | None = None
             t_ready_ns: int | None = None
-            probe_mapped = False
+            deadline = time.monotonic() + iter_timeout
 
             try:
                 while t_ready_ns is None:
-                    libX11.XNextEvent(dpy, ctypes.byref(ev))
-                    # PropertyNotify == 28, PropertyNewValue == 0
-                    if ev.type == 28 and ev.xproperty.window == root and ev.xproperty.state == 0:
-                        if ev.xproperty.atom == net_wm_check and t_ewmh_ns is None:
+                    if libX11.XPending(dpy) == 0:
+                        if proc.poll() is not None:
+                            raise RuntimeError(
+                                f"dwm exited unexpectedly during benchmark (code {proc.returncode})"
+                            )
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError(
+                                f"Timed out after {iter_timeout}s waiting for dwm startup (run {run_idx + 1})"
+                            )
+                        readable, _, _ = select.select([x11_fd], [], [], min(0.1, remaining))
+                        if not readable:
+                            continue
+
+                    while libX11.XPending(dpy) > 0 and t_ready_ns is None:
+                        libX11.XNextEvent(dpy, ctypes.byref(ev))
+                        # PropertyNotify == 28, PropertyNewValue == 0
+                        if (
+                            ev.type == 28
+                            and ev.xproperty.window == root
+                            and ev.xproperty.state == 0
+                            and ev.xproperty.atom == net_wm_check
+                            and t_ewmh_ns is None
+                        ):
                             t_ewmh_ns = time.perf_counter_ns()
                             # Map the probe window now: SubstructureRedirect is already active,
                             # so dwm will only handle MapRequest & map it after entering run_loop().
                             libX11.XMapWindow(dpy, probe_win)
                             libX11.XFlush(dpy)
-                        elif ev.xproperty.atom == net_active and t_ewmh_ns is not None and probe_mapped:
+                        # MapNotify == 19
+                        elif ev.type == 19 and ev.xmap.window == probe_win:
                             t_ready_ns = time.perf_counter_ns()
-                    # MapNotify == 19
-                    elif ev.type == 19 and ev.xmap.window == probe_win:
-                        probe_mapped = True
-                        t_ready_ns = time.perf_counter_ns()
 
                 rss_kb = read_vm_hwm_kb(proc.pid)
             finally:
-                proc.terminate()
+                if proc.poll() is None:
+                    proc.terminate()
                 try:
                     _, stderr_bytes = proc.communicate(timeout=2.0)
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     _, stderr_bytes = proc.communicate()
-                if stderr_bytes:
-                    err_txt = stderr_bytes.decode("utf-8", errors="replace").strip()
-                    if err_txt:
-                        raise RuntimeError(f"dwm emitted stderr during benchmark: {err_txt}")
 
                 libX11.XDestroyWindow(dpy, probe_win)
                 libX11.XSync(dpy, 1)
 
                 # Wait for X server to release dwm's selection/SubstructureRedirect on disconnect
-                deadline = time.time() + 2.0
-                while time.time() < deadline:
+                release_deadline = time.monotonic() + 2.0
+                while time.monotonic() < release_deadline:
                     if libX11.XGetSelectionOwner(dpy, net_tray) == 0:
                         break
                     time.sleep(0.002)
+
+                if stderr_bytes:
+                    err_txt = stderr_bytes.decode("utf-8", errors="replace").strip()
+                    if err_txt:
+                        raise RuntimeError(f"dwm emitted stderr during benchmark: {err_txt}")
 
             assert t_ewmh_ns is not None and t_ready_ns is not None
             if run_idx >= warmup:
@@ -277,12 +196,12 @@ def run_e2e_startup_benchmark(
                 if rss_kb is not None:
                     rss_samples.append(rss_kb)
 
-        out = {
-            "e2e_ewmh_ready": compute_stats(ewmh_samples),
-            "e2e_interactive_ready": compute_stats(ready_samples),
+        out: dict[str, dict[str, float | int]] = {
+            "e2e_ewmh_ready": compute_stats(ewmh_samples, unit="ms"),
+            "e2e_interactive_ready": compute_stats(ready_samples, unit="ms"),
         }
         if rss_samples:
-            out["e2e_peak_rss_kb"] = compute_stats(rss_samples)
+            out["e2e_peak_rss_kb"] = compute_stats(rss_samples, unit="kb")
         return out
     finally:
         libX11.XCloseDisplay(dpy)
@@ -296,12 +215,12 @@ def collect_env_metadata() -> dict[str, object]:
         meta["git_commit"] = (
             subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=REPO_ROOT, text=True).strip()
         )
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         meta["git_commit"] = "unknown"
     try:
         fc_out = subprocess.check_output(["fc-list"], text=True, stderr=subprocess.DEVNULL)
         meta["system_font_count"] = len(fc_out.splitlines())
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         meta["system_font_count"] = None
     try:
         for line in Path("/proc/cpuinfo").read_text(encoding="utf-8").splitlines():
@@ -336,9 +255,17 @@ def find_bench_binary(cargo: str) -> Path:
     raise FileNotFoundError("Could not locate compiled `startup` benchmark binary from cargo JSON output")
 
 
+def _stat_val(stats: dict[str, float | int], metric: str, unit_key: str) -> float:
+    key = f"{metric}_{unit_key}"
+    if key in stats:
+        return float(stats[key])
+    # Fallback for older saved baseline reports that used *_ms keys for all metrics
+    return float(stats[f"{metric}_ms"])
+
+
 def format_report(
-    benchmarks: dict[str, dict[str, float]],
-    baseline: dict[str, dict[str, float]] | None = None,
+    benchmarks: dict[str, dict[str, float | int]],
+    baseline: dict[str, dict[str, float | int]] | None = None,
 ) -> str:
     lines: list[str] = []
     if baseline:
@@ -353,24 +280,28 @@ def format_report(
         lines.append("-" * 90)
 
     for name, stats in benchmarks.items():
-        unit = "KB" if name.endswith("_kb") else "ms"
+        is_kb = name.endswith("_kb")
+        unit = "KB" if is_kb else "ms"
+        unit_key = "kb" if is_kb else "ms"
+        cur_p50 = _stat_val(stats, "p50", unit_key)
+        cur_p95 = _stat_val(stats, "p95", unit_key)
         if baseline and name in baseline:
             base = baseline[name]
-            cur_p50 = stats["p50_ms"]
-            base_p50 = base["p50_ms"]
+            base_p50 = _stat_val(base, "p50", unit_key)
             delta = cur_p50 - base_p50
             speedup = (base_p50 / cur_p50) if cur_p50 > 0 else float("inf")
             lines.append(
-                f"{name:<34} {cur_p50:>8.2f}{unit} {base_p50:>8.2f}{unit} {delta:>+8.2f}{unit} {speedup:>8.2f}x {stats['p95_ms']:>8.2f}{unit}"
+                f"{name:<34} {cur_p50:>8.2f}{unit} {base_p50:>8.2f}{unit} {delta:>+8.2f}{unit} {speedup:>8.2f}x {cur_p95:>8.2f}{unit}"
             )
         elif baseline:
             lines.append(
-                f"{name:<34} {stats['p50_ms']:>8.2f}{unit} {'n/a':>10} {'n/a':>10} {'n/a':>9} {stats['p95_ms']:>8.2f}{unit}"
+                f"{name:<34} {cur_p50:>8.2f}{unit} {'n/a':>10} {'n/a':>10} {'n/a':>9} {cur_p95:>8.2f}{unit}"
             )
         else:
             lines.append(
-                f"{name:<34} {stats['min_ms']:>9.3f} {stats['p50_ms']:>9.3f} {stats['mean_ms']:>9.3f} "
-                f"{stats['p95_ms']:>9.3f} {stats['max_ms']:>9.3f} {unit:>5}"
+                f"{name:<34} {_stat_val(stats, 'min', unit_key):>9.3f} {cur_p50:>9.3f} "
+                f"{_stat_val(stats, 'mean', unit_key):>9.3f} {cur_p95:>9.3f} "
+                f"{_stat_val(stats, 'max', unit_key):>9.3f} {unit:>5}"
             )
     return "\n".join(lines)
 
@@ -397,72 +328,19 @@ def main() -> int:
     procs: list[subprocess.Popen] = []
     with tempfile.TemporaryDirectory(prefix="dwm_bench_") as tmp:
         tmp_path = Path(tmp)
-        xdg_rt = tmp_path / "xdg_rt"
-        xdg_rt.mkdir(mode=0o700)
-
         try:
             if args.display:
                 display = args.display
             else:
                 display = pick_free_display(121, 150)
-                sway_bin = shutil.which("sway")
-                xw_bin = shutil.which("Xwayland")
-                xvfb_bin = shutil.which("Xvfb")
-
-                if sway_bin and xw_bin:
-                    sway_conf = tmp_path / "sway.conf"
-                    sway_conf.write_text("xwayland disable\n", encoding="utf-8")
-                    sway_env = os.environ.copy()
-                    sway_env.pop("WAYLAND_DISPLAY", None)
-                    sway_env.pop("DISPLAY", None)
-                    sway_env["WLR_BACKENDS"] = "headless"
-                    sway_env["WLR_LIBINPUT_NO_DEVICES"] = "1"
-                    sway_env["XDG_RUNTIME_DIR"] = str(xdg_rt)
-                    sway_proc = subprocess.Popen(
-                        [sway_bin, "-c", str(sway_conf)],
-                        env=sway_env,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
+                procs.extend(
+                    start_headless_xserver(
+                        display,
+                        tmp_path,
+                        screen="1920x1080x24",
+                        timeout=5.0,
                     )
-                    procs.append(sway_proc)
-
-                    wl_sock = None
-                    deadline = time.time() + 5.0
-                    while time.time() < deadline:
-                        if sway_proc.poll() is not None:
-                            raise RuntimeError(f"sway exited early with code {sway_proc.returncode}")
-                        socks = [
-                            p for p in glob.glob(str(xdg_rt / "wayland-*"))
-                            if not p.endswith(".lock")
-                        ]
-                        if socks:
-                            wl_sock = os.path.basename(socks[0])
-                            break
-                        time.sleep(0.03)
-                    if not wl_sock:
-                        raise TimeoutError("Timed out waiting for headless sway Wayland socket")
-
-                    xw_env = os.environ.copy()
-                    xw_env["XDG_RUNTIME_DIR"] = str(xdg_rt)
-                    xw_env["WAYLAND_DISPLAY"] = wl_sock
-                    xw_proc = subprocess.Popen(
-                        [xw_bin, display, "-ac", "-noreset"],
-                        env=xw_env,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    procs.append(xw_proc)
-                elif xvfb_bin:
-                    xvfb_proc = subprocess.Popen(
-                        [xvfb_bin, display, "-screen", "0", "1920x1080x24", "-ac"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    procs.append(xvfb_proc)
-                else:
-                    raise RuntimeError("Need either (sway + Xwayland) or Xvfb installed")
-
-                wait_for_x11_display(display, timeout=5.0)
+                )
 
             # 1. End-to-end cold-process startup benchmarks
             all_benchmarks = run_e2e_startup_benchmark(

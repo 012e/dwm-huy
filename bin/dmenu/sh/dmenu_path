@@ -5,9 +5,13 @@ cache="$cachedir/dmenu_run"
 
 [ ! -e "$cachedir" ] && mkdir -p "$cachedir"
 
+set -f
 IFS=:
 if stest -dqr -n "$cache" $PATH; then
-	stest -flx $PATH | sort -u | tee "$cache"
+	tmp="$cache.tmp.$$"
+	trap 'rm -f "$tmp"' EXIT HUP INT TERM
+	stest -flx $PATH | sort -u | tee "$tmp"
+	mv -f "$tmp" "$cache"
 else
 	cat "$cache"
 fi

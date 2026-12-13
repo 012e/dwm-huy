@@ -29,12 +29,6 @@ fn main() -> ExitCode {
         }
     }
 
-    let loc_ok = util::set_locale_ctype();
-    let x_sup = X11rbBackend::supports_locale();
-    if !loc_ok || !x_sup {
-        eprintln!("warning: no locale support");
-    }
-
     let cfg = Config::default();
     let backend = match X11rbBackend::connect(None, &cfg, true) {
         Ok(b) => b,
@@ -43,8 +37,6 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-
-    util::setup_sigchld();
 
     let mut wm = WindowManager::new(backend, cfg);
     wm.scan();

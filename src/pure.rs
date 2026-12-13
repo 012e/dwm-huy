@@ -1,6 +1,6 @@
 //! Pure, side-effect-free window manager layout, geometry, rule, and state algorithms.
 
-use crate::types::{Client, LayoutKind, Monitor, Pertag, Rule};
+use crate::types::{Client, FloatGeom, LayoutKind, Monitor, Pertag, Rule, SystrayIcon};
 use crate::util::float_to_nonneg_int;
 use crate::x11::consts::*;
 use crate::x11::{RawRect, Window, WmNormalHints};
@@ -74,6 +74,82 @@ pub fn compute_numlock_mask(nl_keycode: u8, max_key_per_mod: usize, modmap: &[u8
         }
     }
     mask
+}
+
+/// Apply ICCCM `WM_NORMAL_HINTS` fields onto a [`SystrayIcon`].
+pub fn apply_normal_hints_to_systray_icon(ic: &mut SystrayIcon, sh: &WmNormalHints) {
+    ic.basew = if (sh.flags & P_BASE_SIZE) != 0 {
+        sh.basew
+    } else if (sh.flags & P_MIN_SIZE) != 0 {
+        sh.minw
+    } else {
+        0
+    }
+    .max(0);
+
+    ic.baseh = if (sh.flags & P_BASE_SIZE) != 0 {
+        sh.baseh
+    } else if (sh.flags & P_MIN_SIZE) != 0 {
+        sh.minh
+    } else {
+        0
+    }
+    .max(0);
+
+    ic.incw = if (sh.flags & P_RESIZE_INC) != 0 {
+        sh.incw
+    } else {
+        0
+    };
+    ic.inch = if (sh.flags & P_RESIZE_INC) != 0 {
+        sh.inch
+    } else {
+        0
+    };
+    ic.maxw = if (sh.flags & P_MAX_SIZE) != 0 {
+        sh.maxw
+    } else {
+        0
+    };
+    ic.maxh = if (sh.flags & P_MAX_SIZE) != 0 {
+        sh.maxh
+    } else {
+        0
+    };
+
+    ic.minw = if (sh.flags & P_MIN_SIZE) != 0 {
+        sh.minw
+    } else if (sh.flags & P_BASE_SIZE) != 0 {
+        sh.basew
+    } else {
+        0
+    }
+    .max(0);
+
+    ic.minh = if (sh.flags & P_MIN_SIZE) != 0 {
+        sh.minh
+    } else if (sh.flags & P_BASE_SIZE) != 0 {
+        sh.baseh
+    } else {
+        0
+    }
+    .max(0);
+
+    if (sh.flags & P_ASPECT) != 0 {
+        ic.mina = if sh.min_aspect_x > 0 && sh.min_aspect_y > 0 {
+            sh.min_aspect_y as f64 / sh.min_aspect_x as f64
+        } else {
+            0.0
+        };
+        ic.maxa = if sh.max_aspect_x > 0 && sh.max_aspect_y > 0 {
+            sh.max_aspect_x as f64 / sh.max_aspect_y as f64
+        } else {
+            0.0
+        };
+    } else {
+        ic.mina = 0.0;
+        ic.maxa = 0.0;
+    }
 }
 
 /// Apply ICCCM `WM_NORMAL_HINTS` fields onto a [`Client`].
@@ -370,15 +446,12 @@ pub fn scale_polygon(
 }
 
 /// Aggregated result of evaluating client matching rules.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RuleMatchResult {
     pub tags: u32,
     pub has_rule_tags: bool,
     pub is_floating: bool,
-    pub float_x: Option<i32>,
-    pub float_y: Option<i32>,
-    pub float_w: Option<i32>,
-    pub float_h: Option<i32>,
+    pub float_geom: FloatGeom,
     pub float_border_px: Option<i32>,
     pub target_mon_num: Option<i32>,
 }
@@ -395,10 +468,7 @@ pub fn apply_rules_pure(
 ) -> RuleMatchResult {
     let mut is_floating = false;
     let mut tags = 0u32;
-    let mut float_x = None;
-    let mut float_y = None;
-    let mut float_w = None;
-    let mut float_h = None;
+    let mut float_geom = FloatGeom::None;
     let mut float_border_px = None;
     let mut target_mon_num = None;
 
@@ -412,19 +482,8 @@ pub fn apply_rules_pure(
             if r.float_border_px >= 0 {
                 float_border_px = Some(r.float_border_px);
             }
-            if r.is_floating {
-                if r.float_x >= 0 {
-                    float_x = Some(r.float_x);
-                }
-                if r.float_y >= 0 {
-                    float_y = Some(r.float_y);
-                }
-                if r.float_w >= 0 {
-                    float_w = Some(r.float_w);
-                }
-                if r.float_h >= 0 {
-                    float_h = Some(r.float_h);
-                }
+            if r.is_floating && r.float_geom != FloatGeom::None {
+                float_geom = r.float_geom;
             }
             if r.monitor >= 0 {
                 target_mon_num = Some(r.monitor);
@@ -443,10 +502,7 @@ pub fn apply_rules_pure(
         tags: final_tags,
         has_rule_tags,
         is_floating,
-        float_x,
-        float_y,
-        float_w,
-        float_h,
+        float_geom,
         float_border_px,
         target_mon_num,
     }
@@ -621,17 +677,7 @@ pub fn compute_bar_pos(my: i32, mh: i32, bh: i32, showbar: bool, topbar: bool) -
 }
 
 /// Compute scaled `(w, h)` for a systray icon clamped to bar height `bh`.
-#[allow(clippy::too_many_arguments)]
-pub fn compute_systray_icon_geom(
-    ic: &Client,
-    mon: &Monitor,
-    sw: i32,
-    sh: i32,
-    bh: i32,
-    resizehints: bool,
-    w: i32,
-    h: i32,
-) -> (i32, i32) {
+pub fn compute_systray_icon_geom(ic: &SystrayIcon, bh: i32, w: i32, h: i32) -> (i32, i32) {
     let nw = if w == h {
         bh
     } else if h == bh {
@@ -641,21 +687,42 @@ pub fn compute_systray_icon_geom(
     } else {
         bh
     };
-    let nh = bh;
-    let (_, _, _, mut hw, mut hh) = apply_size_hints_pure(
-        ic,
-        mon,
-        sw,
-        sh,
-        bh,
-        resizehints,
-        mon.cur_layout().has_arrange(),
-        ic.x,
-        ic.y,
-        nw,
-        nh,
-        false,
-    );
+    let mut hw = nw.max(bh).max(1);
+    let mut hh = bh.max(1);
+
+    let baseismin = ic.basew == ic.minw && ic.baseh == ic.minh;
+    if !baseismin {
+        hw -= ic.basew;
+        hh -= ic.baseh;
+    }
+    if ic.mina > 0.0 && ic.maxa > 0.0 {
+        let wf = hw as f64;
+        let hf = hh as f64;
+        if hf > 0.0 && ic.maxa < wf / hf {
+            hw = float_to_nonneg_int(hf * ic.maxa + 0.5);
+        } else if wf > 0.0 && ic.mina < hf / wf {
+            hh = float_to_nonneg_int(wf * ic.mina + 0.5);
+        }
+    }
+    if baseismin {
+        hw -= ic.basew;
+        hh -= ic.baseh;
+    }
+    if ic.incw > 0 {
+        hw -= hw % ic.incw;
+    }
+    if ic.inch > 0 {
+        hh -= hh % ic.inch;
+    }
+    hw = (hw + ic.basew).max(ic.minw);
+    hh = (hh + ic.baseh).max(ic.minh);
+    if ic.maxw > 0 {
+        hw = hw.min(ic.maxw);
+    }
+    if ic.maxh > 0 {
+        hh = hh.min(ic.maxh);
+    }
+
     if hh > bh {
         hw = if hw == hh {
             bh

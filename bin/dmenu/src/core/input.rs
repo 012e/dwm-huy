@@ -52,8 +52,8 @@ pub enum PasteSource {
 /// Used by the Windows `WH_KEYBOARD_LL` hook so pressing and releasing `Win` alone
 /// suppresses the Start Menu and toggles `dmenu`, while chords like `Win+E`, `Win+D`,
 /// `Win+L`, `Win+Shift+S`, or `Win+Arrow` continue working untouched.
+#[cfg(any(windows, test))]
 #[derive(Debug, Default, Clone)]
-#[allow(dead_code)]
 pub struct WinKeyDetector {
     /// Virtual-key code of the currently held Win key (`VK_LWIN` or `VK_RWIN`), if any.
     active_win_vk: Option<u32>,
@@ -61,8 +61,8 @@ pub struct WinKeyDetector {
     chord_used: bool,
 }
 
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum WinKeyAction {
     /// Let the key event pass through untouched.
     PassThrough,
@@ -70,7 +70,7 @@ pub enum WinKeyAction {
     TriggerToggle,
 }
 
-#[allow(dead_code)]
+#[cfg(any(windows, test))]
 impl WinKeyDetector {
     pub const VK_LWIN: u32 = 0x5B;
     pub const VK_RWIN: u32 = 0x5C;

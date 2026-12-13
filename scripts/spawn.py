@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import argparse
-import ctypes
 import os
 from pathlib import Path
 import shlex
@@ -11,58 +10,45 @@ import sys
 import tempfile
 import time
 
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
-
-
-def resolve_cargo() -> str:
-    env_cargo = os.environ.get("CARGO")
-    if env_cargo:
-        return env_cargo
-    found = shutil.which("cargo")
-    if found:
-        return found
-    candidate = Path.home() / ".cargo" / "bin" / "cargo"
-    if candidate.exists():
-        return str(candidate)
-    raise FileNotFoundError(f"Could not find 'cargo' on PATH or at {candidate}.")
+from _x11_util import (
+    REPO_ROOT,
+    get_prop_ulongs,
+    load_libx11,
+    pick_free_display,
+    resolve_cargo,
+    terminate_procs,
+    wait_for_x11_display,
+)
 
 
-def pick_free_display(start: int = 2, end: int = 50) -> str:
-    for n in range(start, end + 1):
-        sock = Path(f"/tmp/.X11-unix/X{n}")
-        lock = Path(f"/tmp/.X{n}-lock")
-        if not sock.exists() and not lock.exists():
-            return f":{n}"
-    raise RuntimeError(f"No free X11 display found in :{start}..:{end}")
-
-
-def wait_for_x11_display(display_name: str, xephyr_proc: subprocess.Popen, timeout: float = 5.0) -> None:
-    libX11 = ctypes.CDLL("libX11.so.6")
-    libX11.XOpenDisplay.restype = ctypes.c_void_p
-    libX11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-    libX11.XCloseDisplay.argtypes = [ctypes.c_void_p]
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if xephyr_proc.poll() is not None:
-            raise RuntimeError(f"Xephyr exited early with code {xephyr_proc.returncode}")
-        dpy = libX11.XOpenDisplay(display_name.encode("utf-8"))
-        if dpy:
-            libX11.XCloseDisplay(dpy)
-            return
-        time.sleep(0.05)
-    raise TimeoutError(f"Xephyr display {display_name} did not become ready within {timeout}s")
+def wait_for_wm_ready(
+    display_name: str,
+    dwm_proc: subprocess.Popen,
+    timeout: float = 5.0,
+) -> None:
+    libX11 = load_libx11()
+    dpy = libX11.XOpenDisplay(display_name.encode("utf-8"))
+    if not dpy:
+        raise RuntimeError(f"Failed to open display {display_name}")
+    try:
+        root = libX11.XDefaultRootWindow(dpy)
+        net_wm_check = libX11.XInternAtom(dpy, b"_NET_SUPPORTING_WM_CHECK", 0)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if dwm_proc.poll() is not None:
+                raise RuntimeError(f"dwm exited early with code {dwm_proc.returncode}")
+            if get_prop_ulongs(libX11, dpy, root, net_wm_check):
+                return
+            time.sleep(0.03)
+        raise TimeoutError(
+            f"dwm did not register _NET_SUPPORTING_WM_CHECK on {display_name} within {timeout}s"
+        )
+    finally:
+        libX11.XCloseDisplay(dpy)
 
 
 def set_root_status(display_name: str, text: str) -> None:
-    libX11 = ctypes.CDLL("libX11.so.6")
-    libX11.XOpenDisplay.restype = ctypes.c_void_p
-    libX11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-    libX11.XDefaultRootWindow.restype = ctypes.c_ulong
-    libX11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
-    libX11.XStoreName.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_char_p]
-    libX11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
-    libX11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    libX11 = load_libx11()
     dpy = libX11.XOpenDisplay(display_name.encode("utf-8"))
     if dpy:
         try:
@@ -71,19 +57,6 @@ def set_root_status(display_name: str, text: str) -> None:
             libX11.XSync(dpy, 0)
         finally:
             libX11.XCloseDisplay(dpy)
-
-
-def terminate_procs(procs: list[subprocess.Popen]) -> None:
-    for p in procs:
-        if p.poll() is None:
-            p.terminate()
-    for p in procs:
-        if p.poll() is None:
-            try:
-                p.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait()
 
 
 def main() -> int:
@@ -150,7 +123,7 @@ def main() -> int:
     try:
         xephyr_proc = subprocess.Popen(xephyr_cmd)
         procs.append(xephyr_proc)
-        wait_for_x11_display(display, xephyr_proc, timeout=5.0)
+        wait_for_x11_display(display, server_proc=xephyr_proc, timeout=5.0, poll_interval=0.05)
 
         dwm_env = os.environ.copy()
         dwm_env["DISPLAY"] = display
@@ -165,7 +138,7 @@ def main() -> int:
         dwm_proc = subprocess.Popen(dwm_cmd, env=dwm_env)
         procs.append(dwm_proc)
 
-        time.sleep(0.4)
+        wait_for_wm_ready(display, dwm_proc, timeout=5.0)
         set_root_status(display, f"dwm-rust [{display}] | Super+Shift+Return: term | Super+t/m: tile/monocle")
 
         if client_cmd:

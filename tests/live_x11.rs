@@ -21,9 +21,6 @@ use dwm::x11::{ColorSchemeId, X11Backend};
 #[test]
 #[ignore]
 fn live_x11_drw_and_posix_roundtrips() {
-    let _ = util::set_locale_ctype();
-    util::setup_sigchld();
-
     let cfg = Config {
         fonts: vec![
             "nonexistent-font-xyz-99999:size=10".to_string(),
@@ -44,7 +41,7 @@ fn live_x11_drw_and_posix_roundtrips() {
     let root = backend.root();
 
     // 1. Drw creation, font loading, color schemes, text width & clamping, emoji/CJK/combining fallback
-    let mut drw = Drw::create(conn.clone(), screen, root, 400, 30);
+    let mut drw = Drw::create(conn.clone(), screen, root, 400, 30).expect("create drw");
     let loaded = drw.fontset_create(&cfg.fonts);
     assert!(loaded > 0, "drw should load fallback font");
     let scm = drw
@@ -277,7 +274,6 @@ fn live_x11_drw_and_posix_roundtrips() {
     assert!(util::is_executable(Path::new("/bin/sh")));
 
     backend.destroy_window(w);
-    drw.scm_free(scm);
     drop(drw);
     println!("All dwm-rust live X11/Drw safe tests passed!");
 }

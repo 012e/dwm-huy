@@ -8,7 +8,8 @@ use std::env;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::process::Child;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -510,7 +511,7 @@ struct CompletionResponse {
 struct FishWorkerHandle {
     shared: Arc<(Mutex<PendingSlot>, Condvar)>,
     rx: Receiver<CompletionResponse>,
-    child_pid: Arc<AtomicU32>,
+    child: Arc<Mutex<Option<Child>>>,
     dead: Arc<AtomicBool>,
 }
 
@@ -522,13 +523,9 @@ impl Drop for FishWorkerHandle {
             guard.latest = None;
             cvar.notify_all();
         }
-        #[cfg(unix)]
-        {
-            let pid = self.child_pid.load(Ordering::SeqCst);
-            if pid != 0 {
-                unsafe {
-                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
-                }
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(child) = guard.as_mut() {
+                let _ = child.kill();
             }
         }
     }
@@ -768,7 +765,7 @@ fn spawn_custom_worker(
         Condvar::new(),
     ));
     let (tx, rx) = mpsc::channel();
-    let child_pid = Arc::new(AtomicU32::new(0));
+    let child = Arc::new(Mutex::new(None));
     let dead = Arc::new(AtomicBool::new(false));
     let shared_bg = Arc::clone(&shared);
     let dead_bg = Arc::clone(&dead);
@@ -817,7 +814,7 @@ fn spawn_custom_worker(
     FishWorkerHandle {
         shared,
         rx,
-        child_pid,
+        child,
         dead,
     }
 }
@@ -844,11 +841,11 @@ end
         Condvar::new(),
     ));
     let (tx, rx): (Sender<CompletionResponse>, Receiver<CompletionResponse>) = mpsc::channel();
-    let child_pid = Arc::new(AtomicU32::new(0));
+    let child_slot = Arc::new(Mutex::new(None));
     let dead = Arc::new(AtomicBool::new(false));
 
     let shared_bg = Arc::clone(&shared);
-    let child_pid_bg = Arc::clone(&child_pid);
+    let child_slot_bg = Arc::clone(&child_slot);
     let dead_bg = Arc::clone(&dead);
 
     thread::spawn(move || {
@@ -865,6 +862,14 @@ end
             }
         };
 
+        let kill_and_reap = |slot: &Arc<Mutex<Option<Child>>>| {
+            let taken = slot.lock().ok().and_then(|mut g| g.take());
+            if let Some(mut c) = taken {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        };
+
         let mut child = match Command::new("fish")
             .args(["-c", FISH_WORKER_SCRIPT])
             .stdin(Stdio::piped())
@@ -878,8 +883,6 @@ end
                 return;
             }
         };
-
-        child_pid_bg.store(child.id(), Ordering::SeqCst);
 
         let mut stdin = match child.stdin.take() {
             Some(s) => s,
@@ -899,6 +902,24 @@ end
                 return;
             }
         };
+
+        if let Ok(mut guard) = child_slot_bg.lock() {
+            *guard = Some(child);
+        } else {
+            let _ = child.kill();
+            let _ = child.wait();
+            notify_dead(&tx, &wake);
+            return;
+        }
+
+        // If handle was dropped while spawning, tear down immediately.
+        if shared_bg.0.lock().map(|g| g.shutdown).unwrap_or(true) {
+            drop(stdin);
+            kill_and_reap(&child_slot_bg);
+            dead_bg.store(true, Ordering::SeqCst);
+            return;
+        }
+
         let mut reader = BufReader::new(stdout);
 
         // Drain initial startup handshake up to the first NUL byte.
@@ -906,8 +927,8 @@ end
         match reader.read_until(0, &mut buf) {
             Ok(n) if n > 0 && buf.last() == Some(&0) => {}
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                drop(stdin);
+                kill_and_reap(&child_slot_bg);
                 notify_dead(&tx, &wake);
                 return;
             }
@@ -975,16 +996,14 @@ end
         }
 
         drop(stdin);
-        let _ = child.kill();
-        let _ = child.wait();
-        child_pid_bg.store(0, Ordering::SeqCst);
+        kill_and_reap(&child_slot_bg);
         dead_bg.store(true, Ordering::SeqCst);
     });
 
     FishWorkerHandle {
         shared,
         rx,
-        child_pid,
+        child: child_slot,
         dead,
     }
 }

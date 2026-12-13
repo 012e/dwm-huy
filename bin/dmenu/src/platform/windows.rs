@@ -17,6 +17,7 @@ use std::env;
 use std::ffi::c_void;
 use std::fs;
 use std::mem::{size_of, zeroed};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -40,7 +41,9 @@ use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows_sys::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SendInput, SetActiveWindow, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
@@ -125,30 +128,32 @@ fn send_start_menu_mask_key() {
 }
 
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 && lparam != 0 {
-        let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
-        let msg = wparam as u32;
-        let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-        let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if code >= 0 && lparam != 0 {
+            let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
+            let msg = wparam as u32;
+            let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
 
-        if is_down || is_up {
-            let is_injected = (kb.flags & LLKHF_INJECTED) != 0;
-            let action = if let Ok(mut det) = win_detector().lock() {
-                det.on_key(kb.vkCode, is_down, is_injected)
-            } else {
-                WinKeyAction::PassThrough
-            };
+            if is_down || is_up {
+                let is_injected = (kb.flags & LLKHF_INJECTED) != 0;
+                let action = if let Ok(mut det) = win_detector().lock() {
+                    det.on_key(kb.vkCode, is_down, is_injected)
+                } else {
+                    WinKeyAction::PassThrough
+                };
 
-            if action == WinKeyAction::TriggerToggle {
-                // Cancel Explorer's Start Menu before Win-up reaches the shell, then wake UI.
-                send_start_menu_mask_key();
-                let raw_hwnd = HOOK_TARGET_HWND.load(Ordering::Acquire);
-                if raw_hwnd != 0 {
-                    PostMessageW(raw_hwnd as HWND, WM_APP_TOGGLE, 0, 0);
+                if action == WinKeyAction::TriggerToggle {
+                    // Cancel Explorer's Start Menu before Win-up reaches the shell, then wake UI.
+                    send_start_menu_mask_key();
+                    let raw_hwnd = HOOK_TARGET_HWND.load(Ordering::Acquire);
+                    if raw_hwnd != 0 {
+                        PostMessageW(raw_hwnd as HWND, WM_APP_TOGGLE, 0, 0);
+                    }
                 }
             }
         }
-    }
+    }));
     CallNextHookEx(ptr::null_mut(), code, wparam, lparam)
 }
 
@@ -188,18 +193,20 @@ fn detect_monitor(requested_mon: i32) -> MonitorRect {
         _rect: *mut RECT,
         data: LPARAM,
     ) -> i32 {
-        let list = &mut *(data as *mut Vec<MonitorRect>);
-        let mut info: MONITORINFO = zeroed();
-        info.cbSize = size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(hmon, &mut info) != 0 {
-            let r = info.rcWork;
-            list.push(MonitorRect::new(
-                r.left,
-                r.top,
-                r.right - r.left,
-                r.bottom - r.top,
-            ));
-        }
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let list = &mut *(data as *mut Vec<MonitorRect>);
+            let mut info: MONITORINFO = zeroed();
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(hmon, &mut info) != 0 {
+                let r = info.rcWork;
+                list.push(MonitorRect::new(
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                ));
+            }
+        }));
         1
     }
 
@@ -264,10 +271,11 @@ fn read_clipboard_text(hwnd: HWND) -> Option<String> {
         }
         let handle = GetClipboardData(CF_UNICODETEXT);
         let result = if !handle.is_null() {
+            let max_units = GlobalSize(handle as HGLOBAL) / size_of::<u16>();
             let ptr = GlobalLock(handle as HGLOBAL) as *const u16;
             if !ptr.is_null() {
                 let mut len = 0usize;
-                while *ptr.add(len) != 0 {
+                while len < max_units && *ptr.add(len) != 0 {
                     len += 1;
                 }
                 let slice = std::slice::from_raw_parts(ptr, len);
@@ -334,7 +342,7 @@ fn launch_target(target: &str) {
 }
 
 /// Index Windows Start Menu shortcuts (`.lnk`, `.url`) and `PATH` executables for launcher mode.
-fn discover_windows_apps(fonts: &mut FontEngine, lrpad: i32) -> Vec<Item> {
+fn discover_windows_apps(fonts: &mut FontEngine, lrpad: i32, measure_widths: bool) -> Vec<Item> {
     let mut entries: Vec<(String, String)> = Vec::new();
     let mut seen_names: HashSet<String> = HashSet::new();
 
@@ -395,7 +403,11 @@ fn discover_windows_apps(fonts: &mut FontEngine, lrpad: i32) -> Vec<Item> {
     entries
         .into_iter()
         .map(|(display, target)| {
-            let width = fonts.measure_text(&display) + lrpad;
+            let width = if measure_widths {
+                fonts.measure_text(&display) + lrpad
+            } else {
+                0
+            };
             Item::app(display, target, width)
         })
         .collect()
@@ -451,17 +463,55 @@ struct WinRuntime {
     exit_result: Option<CompResult<()>>,
 }
 
+enum DeferredWindowOp {
+    None,
+    Show {
+        hwnd: HWND,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    },
+    Hide(HWND),
+}
+
+fn execute_deferred(op: DeferredWindowOp) {
+    match op {
+        DeferredWindowOp::None => {}
+        DeferredWindowOp::Show { hwnd, x, y, w, h } => {
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                );
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            force_foreground_focus(hwnd);
+        }
+        DeferredWindowOp::Hide(hwnd) => unsafe {
+            ShowWindow(hwnd, SW_HIDE);
+        },
+    }
+}
+
 impl WinRuntime {
     fn redraw(&mut self) {
-        render_menu(&mut self.state, &mut self.fonts, &mut self.canvas, true);
+        self.state.update_matches(&mut self.fonts);
+        render_menu(&self.state, &mut self.fonts, &mut self.canvas, true);
         unsafe {
             InvalidateRect(self.hwnd, ptr::null(), 0);
         }
     }
 
-    fn show_menu(&mut self) {
+    fn show_menu(&mut self) -> DeferredWindowOp {
         if self.daemon_mode && self.app_launcher_mode {
-            let apps = discover_windows_apps(&mut self.fonts, self.state.lrpad);
+            let measure_widths = self.state.config.lines == 0;
+            let apps = discover_windows_apps(&mut self.fonts, self.state.lrpad, measure_widths);
             self.state.reset_session(Some(apps));
         } else if self.daemon_mode {
             self.state.reset_session(None);
@@ -473,47 +523,45 @@ impl WinRuntime {
         let outer_w = inner_w + (2 * bw) as i32;
         let outer_h = inner_h + (2 * bw) as i32;
 
-        render_menu(&mut self.state, &mut self.fonts, &mut self.canvas, true);
+        self.state.update_matches(&mut self.fonts);
+        render_menu(&self.state, &mut self.fonts, &mut self.canvas, true);
 
-        unsafe {
-            SetWindowPos(
-                self.hwnd,
-                HWND_TOPMOST,
-                x,
-                y,
-                outer_w.max(1),
-                outer_h.max(1),
-                SWP_SHOWWINDOW | SWP_NOACTIVATE,
-            );
-            InvalidateRect(self.hwnd, ptr::null(), 0);
-        }
-        force_foreground_focus(self.hwnd);
         self.visible = true;
+        DeferredWindowOp::Show {
+            hwnd: self.hwnd,
+            x,
+            y,
+            w: outer_w.max(1),
+            h: outer_h.max(1),
+        }
     }
 
-    fn hide_or_exit(&mut self, res: CompResult<()>) {
+    fn hide_or_exit(&mut self, res: CompResult<()>) -> DeferredWindowOp {
         if self.daemon_mode {
             self.visible = false;
-            unsafe {
-                ShowWindow(self.hwnd, SW_HIDE);
-            }
+            DeferredWindowOp::Hide(self.hwnd)
         } else {
             self.exit_result = Some(res);
             unsafe {
                 PostQuitMessage(0);
             }
+            DeferredWindowOp::None
         }
     }
 
-    fn handle_menu_action(&mut self, action: MenuAction) {
+    fn handle_menu_action(&mut self, action: MenuAction) -> DeferredWindowOp {
         match action {
-            MenuAction::None => {}
-            MenuAction::Redraw => self.redraw(),
+            MenuAction::None => DeferredWindowOp::None,
+            MenuAction::Redraw => {
+                self.redraw();
+                DeferredWindowOp::None
+            }
             MenuAction::RequestPaste(_) => {
                 if let Some(text) = read_clipboard_text(self.hwnd) {
                     self.state.insert_paste(&text);
                     self.redraw();
                 }
+                DeferredWindowOp::None
             }
             MenuAction::SubmitText { text, exit } => {
                 self.state.record_frecency(&text);
@@ -525,7 +573,9 @@ impl WinRuntime {
                     println!("{}", text);
                 }
                 if exit {
-                    self.hide_or_exit(Ok(()));
+                    self.hide_or_exit(Ok(()))
+                } else {
+                    DeferredWindowOp::None
                 }
             }
             MenuAction::LaunchApp {
@@ -536,31 +586,32 @@ impl WinRuntime {
                 self.state.record_frecency(&display);
                 launch_target(&target);
                 if exit {
-                    self.hide_or_exit(Ok(()));
+                    self.hide_or_exit(Ok(()))
+                } else {
+                    DeferredWindowOp::None
                 }
             }
             MenuAction::CopyClipboard { text, exit } => {
                 if let Err(err) = write_clipboard_text(self.hwnd, &text) {
                     if !self.daemon_mode {
-                        self.hide_or_exit(Die::stderr(format!(
+                        return self.hide_or_exit(Die::stderr(format!(
                             "dmenu: failed to copy numbat result: {}",
                             err
                         )));
-                        return;
                     }
                     eprintln!("dmenu: failed to copy numbat result: {}", err);
                 }
                 if exit {
-                    self.hide_or_exit(Ok(()));
+                    self.hide_or_exit(Ok(()))
+                } else {
+                    DeferredWindowOp::None
                 }
             }
-            MenuAction::Cancel => {
-                self.hide_or_exit(Die::stderr(String::new()));
-            }
+            MenuAction::Cancel => self.hide_or_exit(Die::stderr(String::new())),
         }
     }
 
-    fn on_keydown(&mut self, vk: u16) {
+    fn on_keydown(&mut self, vk: u16) -> DeferredWindowOp {
         let mods = current_modifiers();
         let key = match vk {
             x if x == VK_ESCAPE => Some(Key::Escape),
@@ -591,23 +642,25 @@ impl WinRuntime {
 
         if let Some(k) = key {
             let action = self.state.handle_key(KeyEvent::new(k, mods));
-            self.handle_menu_action(action);
+            self.handle_menu_action(action)
+        } else {
+            DeferredWindowOp::None
         }
     }
 
-    fn on_char(&mut self, code_unit: u16) {
+    fn on_char(&mut self, code_unit: u16) -> DeferredWindowOp {
         let mods = current_modifiers();
         if mods.ctrl || mods.alt {
-            return;
+            return DeferredWindowOp::None;
         }
         // Handle UTF-16 surrogate pairs for non-BMP Unicode characters.
         if (0xD800..=0xDBFF).contains(&code_unit) {
             self.high_surrogate = Some(code_unit);
-            return;
+            return DeferredWindowOp::None;
         }
         let ch = if (0xDC00..=0xDFFF).contains(&code_unit) {
             let Some(hi) = self.high_surrogate.take() else {
-                return;
+                return DeferredWindowOp::None;
             };
             let cp = 0x10000 + (((hi as u32 - 0xD800) << 10) | (code_unit as u32 - 0xDC00));
             char::from_u32(cp)
@@ -617,15 +670,15 @@ impl WinRuntime {
         };
 
         let Some(c) = ch else {
-            return;
+            return DeferredWindowOp::None;
         };
         if c.is_control() {
-            return;
+            return DeferredWindowOp::None;
         }
         let action = self
             .state
             .handle_key(KeyEvent::new(Key::Char(c), Modifiers::default()));
-        self.handle_menu_action(action);
+        self.handle_menu_action(action)
     }
 
     fn paint(&self, hwnd: HWND) {
@@ -692,75 +745,98 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match msg {
+    catch_unwind(AssertUnwindSafe(|| match msg {
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             RUNTIME.with(|slot| {
-                if let Some(rt) = slot.borrow().as_ref() {
-                    rt.paint(hwnd);
+                if let Ok(guard) = slot.try_borrow() {
+                    if let Some(rt) = guard.as_ref() {
+                        rt.paint(hwnd);
+                    }
                 }
             });
             0
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
-            RUNTIME.with(|slot| {
-                if let Some(rt) = slot.borrow_mut().as_mut() {
-                    rt.on_keydown(wparam as u16);
+            let op = RUNTIME.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        return rt.on_keydown(wparam as u16);
+                    }
                 }
+                DeferredWindowOp::None
             });
+            execute_deferred(op);
             0
         }
         WM_CHAR => {
-            RUNTIME.with(|slot| {
-                if let Some(rt) = slot.borrow_mut().as_mut() {
-                    rt.on_char(wparam as u16);
+            let op = RUNTIME.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        return rt.on_char(wparam as u16);
+                    }
                 }
+                DeferredWindowOp::None
             });
+            execute_deferred(op);
             0
         }
         WM_ACTIVATE => {
             let state = (wparam & 0xFFFF) as u32;
             if state == WA_INACTIVE {
-                RUNTIME.with(|slot| {
-                    if let Some(rt) = slot.borrow_mut().as_mut() {
-                        if rt.visible && rt.daemon_mode {
-                            rt.visible = false;
-                            ShowWindow(hwnd, SW_HIDE);
+                let op = RUNTIME.with(|slot| {
+                    if let Ok(mut guard) = slot.try_borrow_mut() {
+                        if let Some(rt) = guard.as_mut() {
+                            if rt.visible && rt.daemon_mode {
+                                rt.visible = false;
+                                return DeferredWindowOp::Hide(hwnd);
+                            }
                         }
                     }
+                    DeferredWindowOp::None
                 });
+                execute_deferred(op);
             }
             0
         }
         WM_APP_TOGGLE => {
-            RUNTIME.with(|slot| {
-                if let Some(rt) = slot.borrow_mut().as_mut() {
-                    if rt.visible {
-                        rt.visible = false;
-                        ShowWindow(hwnd, SW_HIDE);
-                    } else {
-                        rt.show_menu();
+            let op = RUNTIME.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        if rt.visible {
+                            rt.visible = false;
+                            return DeferredWindowOp::Hide(hwnd);
+                        }
+                        return rt.show_menu();
                     }
                 }
+                DeferredWindowOp::None
             });
+            execute_deferred(op);
             0
         }
         WM_APP_WAKE => {
             RUNTIME.with(|slot| {
-                if let Some(rt) = slot.borrow_mut().as_mut() {
-                    if rt.state.poll_async_ready() && rt.visible {
-                        rt.redraw();
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        if rt.state.poll_async_ready() && rt.visible {
+                            rt.redraw();
+                        }
                     }
                 }
             });
             0
         }
         WM_CLOSE => {
-            RUNTIME.with(|slot| {
-                if let Some(rt) = slot.borrow_mut().as_mut() {
-                    rt.hide_or_exit(Die::stderr(String::new()));
+            let op = RUNTIME.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        return rt.hide_or_exit(Die::stderr(String::new()));
+                    }
                 }
+                DeferredWindowOp::None
             });
+            execute_deferred(op);
             0
         }
         WM_DESTROY => {
@@ -768,7 +844,8 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
 }
 
 /// Attach to the parent terminal console (if any) when stdout isn't already redirected,
@@ -853,12 +930,13 @@ pub fn run(config: Config) -> CompResult<()> {
     let font_h = fonts.primary_font_height();
     let mut state = MenuState::new(config, font_h);
 
+    let measure_widths = state.config.lines == 0;
     let initial_items = if state.config.nostdin {
         Vec::new()
     } else if app_launcher_mode {
-        discover_windows_apps(&mut fonts, state.lrpad)
+        discover_windows_apps(&mut fonts, state.lrpad, measure_widths)
     } else {
-        read_stdin_items(&mut fonts, state.lrpad, state.config.lines == 0)?
+        read_stdin_items(&mut fonts, state.lrpad, measure_widths)?
     };
     state.set_items(initial_items);
 
@@ -917,7 +995,16 @@ pub fn run(config: Config) -> CompResult<()> {
 
     let _hook = if daemon_mode && state.config.grab_winkey {
         HOOK_TARGET_HWND.store(hwnd_raw, Ordering::Release);
-        Some(KeyboardHook::install()?)
+        match KeyboardHook::install() {
+            Ok(hook) => Some(hook),
+            Err(err) => {
+                HOOK_TARGET_HWND.store(0, Ordering::Release);
+                unsafe {
+                    DestroyWindow(hwnd);
+                }
+                return Err(err);
+            }
+        }
     } else {
         None
     };
@@ -938,11 +1025,13 @@ pub fn run(config: Config) -> CompResult<()> {
     });
 
     if !daemon_mode {
-        RUNTIME.with(|slot| {
-            if let Some(rt) = slot.borrow_mut().as_mut() {
-                rt.show_menu();
-            }
+        let op = RUNTIME.with(|slot| {
+            slot.borrow_mut()
+                .as_mut()
+                .map(WinRuntime::show_menu)
+                .unwrap_or(DeferredWindowOp::None)
         });
+        execute_deferred(op);
     }
 
     unsafe {

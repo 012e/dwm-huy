@@ -14,21 +14,16 @@ path = "src/main.rs"
 
 [dependencies]
 attohttpc = { version = "0.27.0", default-features = false }
-clap = { version = "2.33.3", features = ["yaml"] }
-fontdb = { version = "0.24", default-features = false, features = ["std", "fs"] }
-itertools = "0.9"
-lazy_static = "1.4.0"
+clap = { workspace = true }
+fontdb = { workspace = true, features = ["std", "fs"] }
 nucleo-matcher = "0.3"
 numbat = { version = "1.24.0", default-features = false }
-regex = "1"
-rustc_version_runtime = "0.2.0"
-swash = "0.2"
+swash = { workspace = true }
 unicode-segmentation = "1.6.0"
-yaml-rust = "0.3"
 
 [target.'cfg(unix)'.dependencies]
 attohttpc = { version = "0.27.0", default-features = false, features = ["tls-rustls-webpki-roots"] }
-fontdb = { version = "0.24", default-features = false, features = ["std", "fs", "fontconfig"] }
+fontdb = { workspace = true, features = ["std", "fs", "fontconfig"] }
 libc = "0.2"
 x11 = "2.18.2"
 
@@ -57,3 +52,6 @@ default = ["Xinerama"]
 
 [package.metadata.dist]
 dist = true
+
+[lints.rust]
+unsafe_code = "allow"

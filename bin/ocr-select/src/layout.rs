@@ -2,7 +2,9 @@
 
 use std::ops::Range;
 
-use crate::ocr::{Rect, WordBox};
+use x11_overlay::geom::Rect;
+
+use crate::ocr::WordBox;
 
 /// A horizontal run of OCR words belonging to the same visual line.
 #[derive(Debug, Clone)]
@@ -445,17 +447,27 @@ impl OcrDocument {
         if self.words.is_empty() {
             return (lo, hi);
         }
+        let max_w = self.words.len() - 1;
         match granularity {
-            Granularity::Char => (lo, hi),
+            Granularity::Char => {
+                let lo_w = lo.word_idx.min(max_w);
+                let hi_w = hi.word_idx.min(max_w);
+                (
+                    TextPos::new(lo_w, lo.char_idx.min(self.words[lo_w].char_count)),
+                    TextPos::new(hi_w, hi.char_idx.min(self.words[hi_w].char_count)),
+                )
+            }
             Granularity::Word => {
-                let s = TextPos::new(lo.word_idx, 0);
-                let e_w = hi.word_idx.min(self.words.len() - 1);
-                let e = TextPos::new(e_w, self.words[e_w].char_count);
-                (s, e)
+                let s_w = lo.word_idx.min(max_w);
+                let e_w = hi.word_idx.min(max_w);
+                (
+                    TextPos::new(s_w, 0),
+                    TextPos::new(e_w, self.words[e_w].char_count),
+                )
             }
             Granularity::Line => {
-                let lo_line = self.word_line(lo.word_idx.min(self.words.len() - 1));
-                let hi_line = self.word_line(hi.word_idx.min(self.words.len() - 1));
+                let lo_line = self.word_line(lo.word_idx.min(max_w));
+                let hi_line = self.word_line(hi.word_idx.min(max_w));
                 let first_w = self.lines[lo_line].word_range.start;
                 let last_w = self.lines[hi_line].word_range.end - 1;
                 (

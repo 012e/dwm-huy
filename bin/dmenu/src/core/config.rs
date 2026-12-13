@@ -81,6 +81,7 @@ impl ColorPair {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 #[repr(usize)]
 pub enum Schemes {
     SchemeNorm = 0,

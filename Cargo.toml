@@ -8,13 +8,14 @@ repository = "https://github.com/012e/dwm-huy"
 default-run = "dwm"
 
 [dependencies]
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+chrono = { workspace = true }
+dwm-theme = { workspace = true }
 fastrand = "2"
-fontdb = { version = "0.24", default-features = false, features = ["std", "fs", "fontconfig"] }
-rustix = { version = "1", features = ["fs", "event"] }
-swash = "0.2"
-thiserror = "2"
-x11rb = { version = "0.14", features = ["xinerama"] }
+fontdb = { workspace = true, features = ["std", "fs", "fontconfig"] }
+rustix = { workspace = true, features = ["fs", "event"] }
+swash = { workspace = true }
+thiserror = { workspace = true }
+x11rb = { workspace = true, features = ["xinerama"] }
 
 [dev-dependencies]
 proptest = "1"
@@ -33,8 +34,40 @@ name = "startup"
 harness = false
 
 [workspace]
-members = [".", "bin/dmenu", "bin/dmenu/stest", "bin/ocr-select", "bin/capture-menu", "bin/tpop"]
-default-members = [".", "bin/dmenu", "bin/dmenu/stest", "bin/ocr-select", "bin/capture-menu", "bin/tpop"]
+members = [
+    ".",
+    "crates/dwm-theme",
+    "crates/x11-overlay",
+    "bin/dmenu",
+    "bin/dmenu/stest",
+    "bin/ocr-select",
+    "bin/capture-menu",
+    "bin/tpop",
+]
+default-members = [
+    ".",
+    "crates/dwm-theme",
+    "crates/x11-overlay",
+    "bin/dmenu",
+    "bin/dmenu/stest",
+    "bin/ocr-select",
+    "bin/capture-menu",
+    "bin/tpop",
+]
+
+[workspace.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4.5", features = ["derive"] }
+dwm-theme = { path = "crates/dwm-theme" }
+fontdb = { version = "0.24", default-features = false }
+rustix = { version = "1", default-features = false }
+swash = "0.2"
+thiserror = "2"
+x11-overlay = { path = "crates/x11-overlay" }
+x11rb = "0.14"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
 
 [profile.release]
 opt-level = 3
@@ -46,10 +79,9 @@ strip = true
 # The profile that 'dist' will build with
 [profile.dist]
 inherits = "release"
-lto = "thin"
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true
 
 [package.metadata.dist]
 dist = false

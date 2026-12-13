@@ -260,11 +260,20 @@ fn bar_collector_multi_tick_and_low_battery() {
     assert_eq!(collector.source().slept, vec![Duration::from_millis(50)]);
     assert_eq!(collector.source().low_battery_alerts, vec![8]);
 
-    // Tick 2 reuses previous CPU sample without sleeping
+    // Tick 2 reuses previous CPU sample without sleeping; low-battery alert is latched
     let bar2 = collector.collect();
     assert_eq!(bar2, "| 10.0% 3200MB | muted | Wed 25/11 00:15:00 | 8 |");
     assert_eq!(collector.source().slept.len(), 1);
-    assert_eq!(collector.source().low_battery_alerts, vec![8, 8]);
+    assert_eq!(collector.source().low_battery_alerts, vec![8]);
+
+    // Plugging in charger resets the low-battery latch; unplugging below threshold alerts again
+    collector.source_mut().battery = Some((8, true));
+    let _ = collector.collect();
+    assert_eq!(collector.source().low_battery_alerts, vec![8]);
+
+    collector.source_mut().battery = Some((7, false));
+    let _ = collector.collect();
+    assert_eq!(collector.source().low_battery_alerts, vec![8, 7]);
 }
 
 #[test]
@@ -493,7 +502,7 @@ fn scheduled_ticks_refresh_only_time_every_second_and_stats_every_interval() {
 }
 
 #[test]
-fn nonblocking_prime_and_wm_builtin_bar_tick() {
+fn nonblocking_prime_and_wm_builtin_bar_worker() {
     use dwm::config::Config;
     use dwm::wm::WindowManager;
     use dwm::x11::mock::MockBackend;
@@ -508,16 +517,25 @@ fn nonblocking_prime_and_wm_builtin_bar_tick() {
     };
     let t0 = std::time::Instant::now();
     wm.enable_builtin_bar(bar_cfg);
-    // Priming must be non-blocking (never sleeps 150ms)
+    // Starting the background bar worker must be non-blocking
     assert!(t0.elapsed() < Duration::from_millis(80));
 
-    // Tick updates wm.stext directly in memory (no X11 WM_NAME round-trip)
-    assert!(wm.tick_builtin_bar(t0));
+    // Wait briefly for the background worker to publish its initial status line
+    let mut updated = false;
+    for _ in 0..100 {
+        if wm.poll_builtin_bar() {
+            updated = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(updated, "background bar worker should publish status text");
     assert!(
         wm.stext.starts_with("| ")
             && wm.stext.ends_with(" |")
             && wm.stext.matches('|').count() == 5
     );
+    wm.cleanup();
 }
 
 // =========================================================================
@@ -681,7 +699,7 @@ fn autostart_handle_starts_and_stops_cleanly() {
         device_sound_script: None,
         ..Default::default()
     };
-    let mut handle = autostart::launch_builtin_autostart(&cfg, None, None, None);
+    let mut handle = autostart::launch_builtin_autostart(&cfg, None, None);
     let t0 = std::time::Instant::now();
     handle.stop();
     assert!(t0.elapsed() < Duration::from_millis(500));

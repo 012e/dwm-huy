@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
+from abc import ABC, abstractmethod
+import math
 import os
+import shutil
 import subprocess
 import sys
-from abc import ABC, abstractmethod
 
 
 def is_wayland() -> bool:
@@ -62,10 +64,15 @@ class X11Brightness(BrightnessSetter):
 
     def _get_current_relative_brightness(self) -> float:
         out = subprocess.check_output(["xrandr", "--verbose"], text=True)
+        in_screen = False
         for line in out.splitlines():
-            if "brightness:" in line.lower():
+            if not line.startswith((" ", "\t")):
+                in_screen = bool(line.strip()) and line.split()[0] == self.screen_name
+            elif in_screen and "brightness:" in line.lower():
                 return float(line.split()[-1])
-        raise RuntimeError("Could not read current brightness from xrandr --verbose")
+        raise RuntimeError(
+            f"Could not read current brightness for {self.screen_name} from xrandr --verbose"
+        )
 
     def set_brightness(self, new_brightness: float) -> None:
         clamped = min(max(new_brightness, 0.0), 1.0)
@@ -76,6 +83,8 @@ class X11Brightness(BrightnessSetter):
 
 
 def notify(brightness: float) -> None:
+    if not shutil.which("notify-send"):
+        return
     value = int(round(min(max(brightness, 0.0), 1.0) * 100))
     subprocess.run(
         [
@@ -93,7 +102,7 @@ def notify(brightness: float) -> None:
 
 
 def invalid_brightness(brightness: float) -> bool:
-    return brightness < 0 or brightness > 1
+    return not math.isfinite(brightness) or brightness < 0.0 or brightness > 1.0
 
 
 def main() -> None:
@@ -101,7 +110,7 @@ def main() -> None:
     setter: BrightnessSetter = WaylandBrightness() if is_wayland() else X11Brightness()
 
     if len(sys.argv) == 1:
-        print(setter._get_current_relative_brightness())
+        print(setter.get_brightness())
         sys.exit(0)
 
     match sys.argv[1]:
@@ -115,11 +124,16 @@ def main() -> None:
             if len(sys.argv) <= 2:
                 print("Missing argument: new brightness", file=sys.stderr)
                 sys.exit(1)
-            new_brightness = float(sys.argv[2])
+            try:
+                new_brightness = float(sys.argv[2])
+            except ValueError:
+                print("Invalid brightness:", sys.argv[2], file=sys.stderr)
+                sys.exit(1)
             if invalid_brightness(new_brightness):
                 print("Invalid brightness:", sys.argv[2], file=sys.stderr)
                 sys.exit(1)
             setter.set_brightness(new_brightness)
+            notify(setter.get_brightness())
         case _:
             print("Invalid action:", sys.argv[1], file=sys.stderr)
             sys.exit(1)

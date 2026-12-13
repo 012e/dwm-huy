@@ -1,19 +1,17 @@
 pub mod state;
-use std::{
-	collections::HashSet,
-	io::{stdin, Read, Write},
-	process::Command,
-};
+use std::collections::HashSet;
 
-use color_eyre::eyre::{eyre, Result};
-
-use crate::tmux::{
-	self,
-	commands::{
-		kill_current_window, kill_session_by_session_name, kill_sessions_batch,
-		query_sessions_and_windows,
+use crate::{
+	error::{Result, TpopError},
+	tmux::{
+		self,
+		commands::{
+			create_popup_session, detach_client, kill_current_window, kill_session_by_session_name,
+			kill_sessions_batch, new_window, new_window_in_session, query_sessions_and_windows,
+			set_hook,
+		},
+		popup::{open_popup, PopupConfig},
 	},
-	popup::{open_popup, PopupConfig},
 };
 
 pub struct NewCommandPaneConfig {
@@ -21,19 +19,6 @@ pub struct NewCommandPaneConfig {
 	pub path: String,
 	pub silent: bool,
 	pub name: Option<String>,
-}
-
-// TODO: actually implement errors
-#[derive(thiserror::Error, Debug)]
-pub enum PopupEror {
-	#[error("Popup already exists")]
-	AlreadyExists,
-	#[error("Popup does not exist")]
-	DoesNotExist,
-	#[error("Currently in normal mode, can't hide anything")]
-	CantHideNormalMode,
-	#[error("Currently in popup mode, can't show anything")]
-	CantShowPopup,
 }
 
 pub struct Session {
@@ -55,7 +40,7 @@ fn extract_session_state(session_name: &str) -> state::State {
 }
 
 fn format_session_name(session_name: &str, current_window_id: &str) -> String {
-	format!("{}[{}][{}]", POPUP_PREFIX, current_window_id, session_name)
+	format!("{POPUP_PREFIX}[{current_window_id}][{session_name}]")
 }
 
 fn tmux_socket_from_env(tmux_env: &str) -> Option<&str> {
@@ -186,19 +171,19 @@ impl Session {
 		let mut parts = raw.splitn(4, '\t');
 		let name = parts
 			.next()
-			.ok_or_else(|| eyre!("missing session_name"))?
+			.ok_or_else(|| TpopError::InvalidOutput("missing session_name".to_owned()))?
 			.to_owned();
 		let session_id = parts
 			.next()
-			.ok_or_else(|| eyre!("missing session_id"))?
+			.ok_or_else(|| TpopError::InvalidOutput("missing session_id".to_owned()))?
 			.to_owned();
 		let current_window_id = parts
 			.next()
-			.ok_or_else(|| eyre!("missing window_id"))?
+			.ok_or_else(|| TpopError::InvalidOutput("missing window_id".to_owned()))?
 			.to_owned();
 		let current_path = parts
 			.next()
-			.ok_or_else(|| eyre!("missing pane_current_path"))?
+			.ok_or_else(|| TpopError::InvalidOutput("missing pane_current_path".to_owned()))?
 			.to_owned();
 		let state = extract_session_state(&name);
 		Ok(Self {
@@ -218,20 +203,11 @@ impl Session {
 		}
 	}
 
-	fn get_parent_session_name(&self) -> String {
-		if !self.name.starts_with(POPUP_PREFIX) {
-			self.name.clone()
-		} else {
-			format!(
-				"{}[{}][{}]",
-				POPUP_PREFIX, self.current_window_id, self.name
-			)
-		}
-	}
-
 	fn kill_popups(&self) -> Result<()> {
-		assert!(self.state == state::State::Normal);
-		kill_session_by_session_name(self.get_popup_session_name())?;
+		if self.state != state::State::Normal {
+			return Err(TpopError::NotInNormalMode);
+		}
+		kill_session_by_session_name(&self.get_popup_session_name())?;
 		Ok(())
 	}
 
@@ -244,7 +220,7 @@ impl Session {
 			state::State::Popup => {
 				kill_current_window()?;
 			}
-		};
+		}
 		Ok(())
 	}
 
@@ -258,7 +234,7 @@ impl Session {
 
 	pub fn hide_popup(&self) -> Result<()> {
 		if self.state == state::State::Popup {
-			Command::new("tmux").arg("detach").status()?;
+			detach_client()?;
 		}
 		Ok(())
 	}
@@ -283,90 +259,42 @@ impl Session {
 		Ok(())
 	}
 
-	pub fn add_popup_pane(&self) -> Result<()> {
-		Ok(())
-	}
-
 	pub fn spawn_command_window(
 		&self,
 		NewCommandPaneConfig {
 			command,
-			path: _,
+			path,
 			silent,
 			name,
 		}: NewCommandPaneConfig,
 	) -> Result<()> {
 		self.ensure_popup_session_exist()?;
 		let exact_session_target = format!("={}:", self.get_popup_session_name());
-		let mut cmd = Command::new("tmux");
-		cmd.arg("new-window")
-			.arg("-t")
-			.arg(&exact_session_target)
-			.arg("-n")
-			.arg(name.unwrap_or("cmdRunner".to_owned()))
-			.arg(command)
-			.status()?;
+		let window_name = name.as_deref().unwrap_or("cmdRunner");
+		new_window_in_session(&exact_session_target, &path, window_name, &command)?;
 
 		if !silent {
-			Command::new("tmux")
-				.arg("set-hook")
-				.arg("-t")
-				.arg(&exact_session_target)
-				.arg("pane-exited")
-				.arg("detach")
-				.status()?;
+			set_hook(&exact_session_target, "pane-exited", "detach")?;
 			self.show_popup()?;
 		}
 
 		Ok(())
 	}
 
-	fn pause(&self) {
-		let mut stdout = std::io::stdout();
-		let _ = stdout.write(b"Press Enter to continue...");
-		let _ = stdout.flush();
-		let _ = stdin().read(&mut [0]);
-	}
-
 	/// Creates new tmux popup session without displaying it (detached).
-	/// Popup sessions is defined as a session that starts with "popup" prefix.
+	/// Popup sessions are defined as sessions that start with the "popup-" prefix.
 	/// The path of the popup session is the same as the current session.
 	pub fn ensure_popup_session_exist(&self) -> Result<()> {
-		// TODO: check for duplication
 		let popup_session_name = self.get_popup_session_name();
-		if tmux::commands::has_session(popup_session_name.clone())? {
+		if tmux::commands::has_session(&popup_session_name)? {
 			return Ok(());
 		}
-		let exact_target = format!("={popup_session_name}:");
-		Command::new("tmux")
-			.args([
-				"new-session",
-				"-d",
-				"-s",
-				&popup_session_name,
-				"-c",
-				&self.current_path,
-				";",
-				"set-option",
-				"-t",
-				&exact_target,
-				"destroy-unattached",
-				"off",
-				";",
-				"set-option",
-				"-t",
-				&exact_target,
-				"@tpop_parent_session",
-				&self.session_id,
-				";",
-				"set-option",
-				"-t",
-				&exact_target,
-				"@tpop_parent_window",
-				&self.current_window_id,
-			])
-			.status()?;
-		Ok(())
+		create_popup_session(
+			&popup_session_name,
+			&self.current_path,
+			&self.session_id,
+			&self.current_window_id,
+		)
 	}
 
 	pub fn convert_pane_to_popup(&self) -> Result<()> {
@@ -377,20 +305,15 @@ impl Session {
 		let current_window_index = tmux::commands::get_current_session_property("#{window_index}")?;
 
 		// Create new window to replace the old one.
-		Command::new("tmux")
-			.arg("new-window")
-			.arg("-c")
-			.arg(self.current_path.clone())
-			.status()
-			.expect("must be able to create new window");
+		new_window(&self.current_path)?;
 
-		// Ensure that popup session must exists so that we can move current window there
+		// Ensure that popup session exists so that we can move current window there.
 		self.ensure_popup_session_exist()?;
 
 		tmux::commands::move_window(
-			self.name.clone(),
-			current_window_index,
-			self.get_popup_session_name(),
+			&self.name,
+			&current_window_index,
+			&self.get_popup_session_name(),
 		)?;
 
 		Ok(())

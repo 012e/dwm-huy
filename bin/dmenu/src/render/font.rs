@@ -319,7 +319,7 @@ fn normalize_font_token(s: &str) -> String {
 fn is_font_file_ext(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .map_or(false, |ext| {
+        .is_some_and(|ext| {
             ext.eq_ignore_ascii_case("ttf")
                 || ext.eq_ignore_ascii_case("otf")
                 || ext.eq_ignore_ascii_case("ttc")
@@ -1063,7 +1063,9 @@ impl FontEngine {
                     Content::SubpixelMask => {
                         let alpha: Vec<u8> = img
                             .data
-                            .chunks_exact(3)
+                            .as_chunks::<3>()
+                            .0
+                            .iter()
                             .map(|c| ((c[0] as u16 + c[1] as u16 + c[2] as u16) / 3) as u8)
                             .collect();
                         canvas.blend_mask(

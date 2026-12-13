@@ -8,30 +8,7 @@ import argparse
 import json
 from pathlib import Path
 
-
-def replace_exact(text: str, old: str, new: str, *, path: Path, expected: int | None = None) -> str:
-    count = text.count(old)
-    if expected is not None:
-        if count != expected:
-            raise SystemExit(
-                f"Expected exactly {expected} occurrence(s) of {old!r} in {path}, found {count}"
-            )
-    elif count < 1:
-        raise SystemExit(f"Expected at least 1 occurrence of {old!r} in {path}, found 0")
-    return text.replace(old, new)
-
-
-def patch_text_file(path: Path, replacements: list[tuple[str, str, int | None]]) -> None:
-    raw = path.read_bytes()
-    eol = "\r\n" if b"\r\n" in raw else "\n"
-    text = raw.decode("utf-8").replace("\r\n", "\n")
-
-    for old, new, expected in replacements:
-        text = replace_exact(text, old, new, path=path, expected=expected)
-
-    if eol == "\r\n":
-        text = text.replace("\n", "\r\n")
-    path.write_bytes(text.encode("utf-8"))
+from _patch_util import patch_text_file
 
 
 def patch_shell_installer(path: Path, dist_tag: str, release_tag: str, app_version: str) -> None:

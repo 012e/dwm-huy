@@ -15,7 +15,7 @@
 
 name: Release
 permissions:
-  "contents": "write"
+  contents: read
 
 # This task will run whenever you push a git tag that looks like a version
 # like "1.0.0", "v0.1.0-prerelease.1", "my-app/0.1.0", "releases/v1.0.0", etc.
@@ -86,17 +86,21 @@ jobs:
       # but also really annoying to build CI around when it needs secrets to work right.)
       - id: plan
         shell: bash
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             DIST_TAG=""
             RELEASE_TAG=""
             APP_VERSION=""
             TAG_FLAG=""
             dist plan --output-format=json > plan-dist-manifest.json
           else
-            if [ "${{ github.ref_type }}" = "tag" ]; then
-              DIST_TAG="${{ github.ref_name }}"
-              RELEASE_TAG="${{ github.ref_name }}"
+            if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+              DIST_TAG="$GITHUB_REF_NAME"
+              RELEASE_TAG="$GITHUB_REF_NAME"
               APP_VERSION=""
             else
               APP_VERSION=$(dist plan --output-format=json | jq -r '.releases[0].app_version')
@@ -157,7 +161,7 @@ jobs:
         run: |
           if ! command -v cargo > /dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-            echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           fi
       - uses: swatinem/rust-cache@v2
         with:
@@ -176,9 +180,14 @@ jobs:
         run: |
           ${{ matrix.packages_install }}
       - name: Build artifacts
+        shell: bash
+        env:
+          TAG_FLAG: ${{ needs.plan.outputs.tag-flag }}
+          DIST_ARGS: ${{ matrix.dist_args }}
         run: |
           # Actually do builds and make zips and whatnot
-          dist build ${{ needs.plan.outputs.tag-flag }} --print=linkage --output-format=json ${{ matrix.dist_args }} > dist-manifest.json
+          # shellcheck disable=SC2086
+          dist build ${TAG_FLAG:+"$TAG_FLAG"} --print=linkage --output-format=json $DIST_ARGS > dist-manifest.json
           echo "dist ran successfully"
       - id: cargo-dist
         name: Post-build
@@ -230,16 +239,21 @@ jobs:
           merge-multiple: true
       - id: cargo-dist
         shell: bash
+        env:
+          TAG_FLAG: ${{ needs.plan.outputs.tag-flag }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          DIST_TAG: ${{ needs.plan.outputs.dist-tag }}
+          APP_VERSION: ${{ needs.plan.outputs.app-version }}
         run: |
-          dist build ${{ needs.plan.outputs.tag-flag }} --output-format=json "--artifacts=global" > dist-manifest.json
+          dist build ${TAG_FLAG:+"$TAG_FLAG"} --output-format=json "--artifacts=global" > dist-manifest.json
           echo "dist ran successfully"
 
           python3 scripts/patch_win_installer.py target/distrib/dmenu-installer.ps1
-          if [ -n "${{ needs.plan.outputs.tag }}" ] && [ "${{ needs.plan.outputs.tag }}" != "${{ needs.plan.outputs.dist-tag }}" ]; then
+          if [ -n "$RELEASE_TAG" ] && [ "$RELEASE_TAG" != "$DIST_TAG" ]; then
             python3 scripts/patch_release_tag.py \
-              --dist-tag "${{ needs.plan.outputs.dist-tag }}" \
-              --release-tag "${{ needs.plan.outputs.tag }}" \
-              --app-version "${{ needs.plan.outputs.app-version }}" \
+              --dist-tag "$DIST_TAG" \
+              --release-tag "$RELEASE_TAG" \
+              --app-version "$APP_VERSION" \
               --sh target/distrib/dmenu-installer.sh \
               --ps1 target/distrib/dmenu-installer.ps1
           fi
@@ -257,8 +271,11 @@ jobs:
           path: |
             ${{ steps.cargo-dist.outputs.paths }}
             ${{ env.BUILD_MANIFEST_NAME }}
+
   # Determines if we should publish/announce
   host:
+    permissions:
+      contents: write
     needs:
       - plan
       - build-local-artifacts
@@ -290,13 +307,18 @@ jobs:
           merge-multiple: true
       - id: host
         shell: bash
+        env:
+          TAG_FLAG: ${{ needs.plan.outputs.tag-flag }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          DIST_TAG: ${{ needs.plan.outputs.dist-tag }}
+          APP_VERSION: ${{ needs.plan.outputs.app-version }}
         run: |
-          dist host ${{ needs.plan.outputs.tag-flag }} --steps=upload --steps=release --output-format=json > dist-manifest.json
-          if [ -n "${{ needs.plan.outputs.tag }}" ] && [ "${{ needs.plan.outputs.tag }}" != "${{ needs.plan.outputs.dist-tag }}" ]; then
+          dist host ${TAG_FLAG:+"$TAG_FLAG"} --steps=upload --steps=release --output-format=json > dist-manifest.json
+          if [ -n "$RELEASE_TAG" ] && [ "$RELEASE_TAG" != "$DIST_TAG" ]; then
             python3 scripts/patch_release_tag.py \
-              --dist-tag "${{ needs.plan.outputs.dist-tag }}" \
-              --release-tag "${{ needs.plan.outputs.tag }}" \
-              --app-version "${{ needs.plan.outputs.app-version }}" \
+              --dist-tag "$DIST_TAG" \
+              --release-tag "$RELEASE_TAG" \
+              --app-version "$APP_VERSION" \
               --manifest dist-manifest.json
           fi
           echo "artifacts uploaded and released successfully"
@@ -327,34 +349,23 @@ jobs:
           ANNOUNCEMENT_BODY: "${{ fromJson(steps.host.outputs.manifest).announcement_github_body }}"
           RELEASE_COMMIT: "${{ github.sha }}"
           RELEASE_TAG: "${{ needs.plan.outputs.tag }}"
+          GITHUB_REF_TYPE: "${{ github.ref_type }}"
         run: |
           # Write and read notes from a file to avoid quoting breaking things
-          echo "$ANNOUNCEMENT_BODY" > $RUNNER_TEMP/notes.txt
+          printf '%s\n' "$ANNOUNCEMENT_BODY" > "$RUNNER_TEMP/notes.txt"
 
-          if [ "${{ github.ref_type }}" = "branch" ]; then
-            if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-              gh release delete "$RELEASE_TAG" --yes --cleanup-tag
-            fi
-            if gh api "repos/${{ github.repository }}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
-              gh api -X DELETE "repos/${{ github.repository }}/git/refs/tags/${RELEASE_TAG}"
-            fi
+          if [ "$GITHUB_REF_TYPE" = "branch" ] && gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" artifacts/* --clobber
+            gh release edit "$RELEASE_TAG" \
+              --target "$RELEASE_COMMIT" \
+              ${PRERELEASE_FLAG:+"$PRERELEASE_FLAG"} \
+              --title "$ANNOUNCEMENT_TITLE" \
+              --notes-file "$RUNNER_TEMP/notes.txt"
+          else
+            gh release create "$RELEASE_TAG" \
+              --target "$RELEASE_COMMIT" \
+              ${PRERELEASE_FLAG:+"$PRERELEASE_FLAG"} \
+              --title "$ANNOUNCEMENT_TITLE" \
+              --notes-file "$RUNNER_TEMP/notes.txt" \
+              artifacts/*
           fi
-
-          gh release create "$RELEASE_TAG" --target "$RELEASE_COMMIT" $PRERELEASE_FLAG --title "$ANNOUNCEMENT_TITLE" --notes-file "$RUNNER_TEMP/notes.txt" artifacts/*
-
-  announce:
-    needs:
-      - plan
-      - host
-    # use "always() && ..." to allow us to wait for all publish jobs while
-    # still allowing individual publish jobs to skip themselves (for prereleases).
-    # "host" however must run to completion, no skipping allowed!
-    if: ${{ always() && needs.host.result == 'success' }}
-    runs-on: "ubuntu-22.04"
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-          submodules: recursive

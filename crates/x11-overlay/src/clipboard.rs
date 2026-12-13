@@ -1,10 +1,10 @@
 //! Native X11 clipboard integration powered by `arboard` (no `xclip`/`xsel` runtime dependency).
 //!
 //! On X11, clipboard contents vanish when the owning process exits unless a clipboard manager
-//! captures them or a process stays alive to serve `SelectionRequest` events. To let
-//! `capture-menu` exit immediately while keeping copied PNGs and text pasteable until replaced,
-//! we spawn a detached copy of ourselves with [`CLIPBOARD_DAEMON_ARG`], stream the payload over
-//! stdin, wait for a 1-byte readiness byte on stdout, and serve the selection via
+//! captures them or a process stays alive to serve `SelectionRequest` events. To let overlay
+//! tools exit immediately while keeping copied PNGs and text pasteable until replaced, we spawn
+//! a detached copy of the current executable with [`CLIPBOARD_DAEMON_ARG`], stream the payload
+//! over stdin, wait for a 1-byte readiness byte on stdout, and serve the selection via
 //! `arboard::SetExtLinux::wait()`.
 
 use std::borrow::Cow;
@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 
 use arboard::{Clipboard, ImageData, LinuxClipboardKind, SetExtLinux};
 
-/// Hidden internal CLI flag that runs `capture-menu` as a detached clipboard selection holder.
+/// Hidden internal CLI flag that runs the calling binary as a detached clipboard selection holder.
 pub const CLIPBOARD_DAEMON_ARG: &str = "--__clipboard-daemon";
 
 const TAG_TEXT: u8 = b'T';
@@ -174,11 +174,10 @@ fn spawn_clipboard_daemon(payload: &ClipboardPayload) -> Result<(), String> {
     Ok(())
 }
 
-/// Entry point when `capture-menu` is spawned internally with [`CLIPBOARD_DAEMON_ARG`].
+/// Entry point when a companion binary is spawned internally with [`CLIPBOARD_DAEMON_ARG`].
 pub fn run_clipboard_daemon() -> Result<(), String> {
     // Detach into a new session without a controlling terminal so short-lived PTY launchers
-    // (e.g. `dmenu --run` running `fish -c capture-menu` in a tmux pane) do not kill this
-    // selection holder with `SIGHUP` when the parent exits and the PTY closes.
+    // do not kill this selection holder with `SIGHUP` when the parent exits and the PTY closes.
     let _ = rustix::process::setsid();
 
     let mut raw = Vec::new();

@@ -783,7 +783,7 @@ fn systray_full_lifecycle_and_edge_cases() {
         atom: xembed_info,
         state: 0,
     });
-    assert_eq!(wm.systray_icons[0].tags, 0);
+    assert!(!wm.systray_icons[0].mapped);
     assert_eq!(wm.x11.windows[&tray_win].w, 1);
 
     wm.x11.windows.get_mut(&icon1).unwrap().xembed_info = Some(vec![0, XEMBED_MAPPED]);
@@ -792,7 +792,7 @@ fn systray_full_lifecycle_and_edge_cases() {
         atom: xembed_info,
         state: 0,
     });
-    assert_eq!(wm.systray_icons[0].tags, 1);
+    assert!(wm.systray_icons[0].mapped);
     assert_eq!(wm.x11.windows[&tray_win].w, tray_w1);
 
     // ResizeRequest on tray icon scales width proportionally while keeping height == bh

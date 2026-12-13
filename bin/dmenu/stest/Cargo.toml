@@ -5,7 +5,13 @@ edition = "2021"
 license = "GPL-3.0-only"
 
 [dependencies]
-clap = { version = "4.1.8", features = ["derive"] }
+clap = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
+[lints]
+workspace = true
 
 [package.metadata.dist]
 dist = false

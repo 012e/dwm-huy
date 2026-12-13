@@ -7,7 +7,7 @@ use proptest::prelude::*;
 
 use dwm::config::{self, Config};
 use dwm::pure;
-use dwm::types::{Client, LayoutKind, Pertag, Rule};
+use dwm::types::{Client, FloatGeom, LayoutKind, Pertag, Rule};
 use dwm::util;
 use dwm::wm::create_mon;
 use dwm::x11::consts::*;
@@ -163,10 +163,37 @@ fn config_default_parity() {
     assert_eq!(cfg.sp_tag(2), 1u32 << 12);
     assert_eq!(cfg.sp_tag_mask(), 0x7u32 << 10);
 
-    assert_eq!(config::floatx(0.5), 480);
-    assert_eq!(config::floaty(0.5), 270);
-    assert_eq!(config::floatw(0.5), 960);
-    assert_eq!(config::floath(0.5), 540);
+    // Verify monitor-relative FloatGeom resolution across different display sizes
+    assert_eq!(
+        FloatGeom::CenteredFraction {
+            w_frac: 0.5,
+            h_frac: 0.5,
+        }
+        .resolve(1920, 1080),
+        Some((480, 270, 960, 540))
+    );
+    assert_eq!(
+        FloatGeom::CenteredFraction {
+            w_frac: 0.8,
+            h_frac: 0.8,
+        }
+        .resolve(1920, 1080),
+        Some((192, 108, 1536, 864))
+    );
+    assert_eq!(
+        FloatGeom::CenteredFraction {
+            w_frac: 0.5,
+            h_frac: 0.5,
+        }
+        .resolve(2560, 1440),
+        Some((640, 360, 1280, 720))
+    );
+
+    // Verify sp_tag / sp_tag_mask never panic on oversized tag/scratchpad counts
+    let mut big_cfg = cfg.clone();
+    big_cfg.tags = vec!["t".into(); 32];
+    assert_eq!(big_cfg.sp_tag(0), 0);
+    assert_eq!(big_cfg.sp_tag_mask(), 0);
 
     assert_eq!(cfg.taglayouts.len(), cfg.tags.len());
     assert_eq!(cfg.taglayouts[0], LayoutKind::Monocle);
@@ -196,6 +223,15 @@ fn config_default_parity() {
         ),
         "Mod+p should launch dmenu by default"
     );
+
+    // Verify no duplicate (modifier, keysym) bindings
+    let mut seen_keys = HashSet::new();
+    for k in &cfg.keys {
+        assert!(
+            seen_keys.insert((k.modifier, k.keysym)),
+            "duplicate key binding: {k:?}"
+        );
+    }
 
     // Verify no duplicate (click, mask, button) bindings
     let mut seen = HashSet::new();
@@ -504,7 +540,7 @@ fn rules_matching_all_cases() {
     assert!(r_ff.has_rule_tags);
     assert!(!r_ff.is_floating);
     assert_eq!(r_ff.float_border_px, Some(3));
-    assert_eq!(r_ff.float_x, None);
+    assert_eq!(r_ff.float_geom, FloatGeom::None);
 
     let r_floaty = pure::apply_rules_pure(
         &cfg.rules,
@@ -518,13 +554,8 @@ fn rules_matching_all_cases() {
     assert_eq!(r_floaty.tags, cfg.sp_tag(1));
     assert!(r_floaty.is_floating);
     assert_eq!(
-        (
-            r_floaty.float_x,
-            r_floaty.float_y,
-            r_floaty.float_w,
-            r_floaty.float_h
-        ),
-        (Some(192), Some(108), Some(1536), Some(864))
+        r_floaty.float_geom.resolve(1920, 1080),
+        Some((192, 108, 1536, 864))
     );
 
     let r_thunar = pure::apply_rules_pure(
@@ -558,10 +589,7 @@ fn rules_matching_all_cases() {
         tags: 4,
         is_floating: true,
         monitor: 2,
-        float_x: -1,
-        float_y: -1,
-        float_w: -1,
-        float_h: -1,
+        float_geom: FloatGeom::None,
         float_border_px: -1,
     }];
     let r_empty = pure::apply_rules_pure(
@@ -576,8 +604,48 @@ fn rules_matching_all_cases() {
     assert_eq!(r_empty.tags, 4);
     assert!(r_empty.is_floating);
     assert_eq!(r_empty.target_mon_num, Some(2));
-    assert_eq!(r_empty.float_x, None);
+    assert_eq!(r_empty.float_geom, FloatGeom::None);
     assert_eq!(r_empty.float_border_px, None);
+}
+
+#[test]
+fn mock_backend_mask_event_filters_by_mask() {
+    use dwm::x11::mock::MockBackend;
+    use dwm::x11::{X11Backend, XEvent};
+
+    let mut mock = MockBackend::new(1920, 1080);
+    mock.mask_events.push_back(XEvent::KeyPress {
+        win: 1,
+        keycode: 36,
+        state: 0,
+    });
+    mock.mask_events
+        .push_back(XEvent::Expose { win: 1, count: 0 });
+    mock.mask_events.push_back(XEvent::ButtonRelease {
+        win: 1,
+        x: 0,
+        y: 0,
+        button: BUTTON1,
+        state: 0,
+    });
+
+    assert_eq!(
+        mock.mask_event(EXPOSURE_MASK),
+        Some(XEvent::Expose { win: 1, count: 0 })
+    );
+    assert_eq!(
+        mock.mask_event(BUTTON_RELEASE_MASK),
+        Some(XEvent::ButtonRelease {
+            win: 1,
+            x: 0,
+            y: 0,
+            button: BUTTON1,
+            state: 0,
+        })
+    );
+    // Unmatched KeyPress remains in queue and is not returned for EXPOSURE_MASK
+    assert_eq!(mock.mask_event(EXPOSURE_MASK), None);
+    assert_eq!(mock.mask_events.len(), 1);
 }
 
 #[test]

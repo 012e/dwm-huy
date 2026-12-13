@@ -1,6 +1,4 @@
-use std::process::Command;
-
-use color_eyre::eyre::Result;
+use crate::{error::Result, tmux::commands::run_tmux};
 
 pub struct PopupConfig {
 	pub command: Option<Vec<String>>,
@@ -17,21 +15,22 @@ pub fn open_popup(
 		height,
 	}: PopupConfig,
 ) -> Result<()> {
-	let mut cmd = Command::new("tmux");
-	cmd.arg("popup").arg("-d").arg(path);
+	let mut args = vec!["popup".to_owned(), "-d".to_owned(), path];
 
 	if let Some(width) = width {
-		cmd.arg("-w").arg(width.to_string() + "%");
+		args.push("-w".to_owned());
+		args.push(format!("{width}%"));
 	}
 
 	if let Some(height) = height {
-		cmd.arg("-h").arg(height.to_string() + "%");
+		args.push("-h".to_owned());
+		args.push(format!("{height}%"));
 	}
 
 	if let Some(command) = command {
-		cmd.arg("-E").args(command);
+		args.push("-E".to_owned());
+		args.extend(command);
 	}
 
-	cmd.status()?;
-	Ok(())
+	run_tmux(&args)
 }

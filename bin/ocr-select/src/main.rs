@@ -15,6 +15,8 @@ use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
 
+use x11_overlay::clipboard::{CLIPBOARD_DAEMON_ARG, run_clipboard_daemon};
+
 use crate::layout::{OcrDocument, Selection};
 use crate::ocr::{OcrEngine, OcrModel, bundled_viesvtr_sizes, ensure_model_files};
 use crate::x11_app::{AppOptions, run_headless_bench, run_overlay};
@@ -52,6 +54,7 @@ CONTROLS:
 
 enum CliCommand {
     Help,
+    ClipboardDaemon,
     DownloadModels(AppOptions),
     Bench(AppOptions),
     Image {
@@ -72,6 +75,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(CliCommand::Help),
+            CLIPBOARD_DAEMON_ARG => return Ok(CliCommand::ClipboardDaemon),
             "-m" | "--model" => {
                 let val = it.next().ok_or_else(|| {
                     format!("{arg} requires a model (viesvtr, tiny, small, medium)")
@@ -130,6 +134,12 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliCommand, Str
 fn main() {
     match parse_args(env::args()) {
         Ok(CliCommand::Help) => print!("{HELP}"),
+        Ok(CliCommand::ClipboardDaemon) => {
+            if let Err(e) = run_clipboard_daemon() {
+                eprintln!("ocr-select: {e}");
+                process::exit(1);
+            }
+        }
         Ok(CliCommand::DownloadModels(opts)) => {
             if opts.ocr.model == OcrModel::VieSvtr && opts.ocr.model_dir.is_none() {
                 let (det_bytes, rec_bytes) = bundled_viesvtr_sizes();
@@ -216,14 +226,18 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::layout::{Granularity, OcrDocument, Selection, TextPos};
     use crate::ocr::{
-        OcrConfig, OcrModel, Rect, WordBox, decode_viesvtr_words, is_dark_rgb_crop,
-        viesvtr_target_width,
+        OcrConfig, OcrModel, WordBox, decode_viesvtr_words, is_dark_rgb_crop, viesvtr_target_width,
     };
     use crate::render::{OverlayCanvas, RenderParams};
     use image::{Rgb, RgbImage};
+    use x11_overlay::font::OverlayFont;
+    use x11_overlay::geom::Rect;
+    use x11_overlay::theme::{Theme, default_dwm_font, parse_hex_rgb};
 
     #[test]
     fn cli_parses_all_flags() {
@@ -420,23 +434,22 @@ mod tests {
         };
         assert_eq!(doc.selected_text(&line_sel), "hello world");
 
-        // Smoke test software compositor on a small BGRA canvas (using dwm::config font & theme).
-        let font = crate::render::HudFont::load(crate::render::default_dwm_font());
+        // Smoke test software compositor on a small BGRA canvas (using dwm_theme font & theme).
+        let font = OverlayFont::load(default_dwm_font());
         assert!(font.is_some(), "should resolve dwm's font via fc-match");
-        let theme = crate::render::Theme::from_dwm_config();
-        assert_eq!(
-            theme.hud_bg,
-            crate::render::parse_hex_rgb(dwm::config::COL_GRAY1).unwrap()
+        let theme = Theme::from_dwm_config();
+        assert_eq!(theme.bg, parse_hex_rgb(dwm_theme::COL_GRAY1).unwrap());
+        assert_eq!(theme.sel_fg, parse_hex_rgb(dwm_theme::COL_GRAY4).unwrap());
+        assert_eq!(theme.border, parse_hex_rgb(dwm_theme::COL_BORDER).unwrap());
+        let mon = Rect::new(0, 0, 420, 120);
+        let mut canvas = OverlayCanvas::new(
+            420,
+            120,
+            Arc::new(vec![40u8; 420 * 120 * 4]),
+            mon,
+            font,
+            theme,
         );
-        assert_eq!(
-            theme.hud_fg,
-            crate::render::parse_hex_rgb(dwm::config::COL_GRAY4).unwrap()
-        );
-        assert_eq!(
-            theme.hud_border,
-            crate::render::parse_hex_rgb(dwm::config::COL_BORDER).unwrap()
-        );
-        let mut canvas = OverlayCanvas::new(420, 120, vec![40u8; 420 * 120 * 4], font, theme);
         let dirty = canvas.composite_region(
             Rect::new(0, 0, 420, 120),
             &RenderParams {
@@ -448,5 +461,39 @@ mod tests {
             },
         );
         assert_eq!(dirty, Rect::new(0, 0, 420, 120));
+    }
+
+    #[test]
+    fn out_of_bounds_stream_selection_is_clamped_safely() {
+        let doc = OcrDocument::from_words(vec![WordBox::new(
+            Rect::new(10, 10, 50, 18),
+            "only".into(),
+            95.0,
+        )]);
+        for granularity in [Granularity::Char, Granularity::Word, Granularity::Line] {
+            let stale = Selection::Stream {
+                anchor: TextPos::new(99, 50),
+                focus: TextPos::new(120, 80),
+                anchor_block: 5,
+                granularity,
+            };
+            let _ = doc.selected_rects(&stale);
+            let _ = doc.selected_text(&stale);
+        }
+    }
+
+    #[test]
+    fn hud_pill_centers_on_active_monitor_not_virtual_bezel() {
+        let mon_right = Rect::new(1920, 0, 1920, 1080);
+        let mut canvas = OverlayCanvas::new(
+            3840,
+            1080,
+            Arc::new(vec![0u8; 3840 * 1080 * 4]),
+            mon_right,
+            None,
+            Theme::from_dwm_config(),
+        );
+        let hud = canvas.hud_rect("Scanning...");
+        assert!(hud.x >= mon_right.x && hud.right() <= mon_right.right());
     }
 }

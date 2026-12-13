@@ -1,26 +1,16 @@
-use clap::Parser;
-use std::clone::Clone;
-use std::fmt::Error as FmtError;
-use std::fmt::{Display, Formatter};
-use std::fs::read_dir;
-use std::fs::DirEntry;
-use std::fs::Metadata;
+use std::fmt::{self, Display, Formatter};
+use std::fs::{self, DirEntry, Metadata};
 use std::io;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::path::Component;
-use std::path::PathBuf;
-use std::result::Result;
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::time::SystemTime;
 
 /// Wraps a [PathBuf] for use in stest.
-///
-/// These files are assumed to be on a unix system.
-///
-/// Error-handling here employs two approaches: system errors (e.g., file IO) induce panic, user
-/// erros (e.g., trying to process a file the user does not have access to) return a helpful error
-/// message wrapped in a result, which composes up to the outer shell of the program.
-#[derive(Clone, Debug, Parser, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct File {
     path_buf: PathBuf,
 }
@@ -31,195 +21,196 @@ impl File {
     }
 
     pub fn from(string: String) -> File {
-        let path_buf = PathBuf::from(string);
-        File { path_buf }
+        File {
+            path_buf: PathBuf::from(string),
+        }
     }
 
-    pub fn read_directory(&self) -> Result<Vec<File>, std::io::Error> {
+    pub fn path(&self) -> &Path {
+        &self.path_buf
+    }
+
+    pub fn read_directory(&self) -> Result<Vec<File>, io::Error> {
         fn dir_entry_to_file(dir_entry: DirEntry) -> File {
             File::new(dir_entry.path())
         }
-        let iterator = read_dir(&self.path_buf)?;
+        let iterator = fs::read_dir(&self.path_buf)?;
         iterator
             .map(|result| result.map(dir_entry_to_file))
             .collect()
     }
 
     pub fn is_hidden(&self) -> bool {
-        fn is_hidden(component: Component) -> bool {
-            fn component_starts_with_dot(component: Component) -> bool {
-                component
-                    .as_os_str()
-                    .to_string_lossy() // Ignore invalid unicode characters.
-                    .starts_with('.')
-            }
+        fn is_hidden_component(component: Component<'_>) -> bool {
             component != Component::CurDir
                 && component != Component::ParentDir
-                && component_starts_with_dot(component)
+                && component.as_os_str().to_string_lossy().starts_with('.')
         }
-        let iterator = self.path_buf.as_path().components();
-        // If a file's path is empty, it cannot be hidden.
-        let option = iterator.last();
-        option
-            .map(|component| is_hidden(component))
-            .unwrap_or(false)
-    }
-
-    pub fn is_block_special(&self) -> Result<bool, io::Error> {
-        fn is_block_special(metadata: Metadata) -> bool {
-            metadata.file_type().is_block_device()
-        }
-        self.metadata().map(is_block_special)
-    }
-
-    pub fn is_character_special(&self) -> Result<bool, io::Error> {
-        fn is_character_special(metadata: Metadata) -> bool {
-            metadata.file_type().is_char_device()
-        }
-        self.metadata().map(is_character_special)
+        self.path_buf
+            .components()
+            .next_back()
+            .is_some_and(is_hidden_component)
     }
 
     pub fn is_directory(&self) -> bool {
         self.path_buf.is_dir()
     }
 
-    pub fn exists(&self) -> Result<bool, io::Error> {
-        self.path_buf.try_exists()
-    }
-
-    pub fn is_file(&self) -> bool {
-        self.path_buf.is_file()
-    }
-
-    /// Check if the file has the set-group-ID bit set.
-    /// See: https://stackoverflow.com/a/50045872/8732788
-    /// See: https://en.wikipedia.org/wiki/Setuid
-    pub fn has_set_group_id(&self) -> Result<bool, io::Error> {
-        fn has_set_group_id(mode: u32) -> bool {
-            mode & 0o2000 != 0
-        }
-        self.mode().map(has_set_group_id)
-    }
-
     pub fn is_symbolic_link(&self) -> bool {
         self.path_buf.is_symlink()
     }
 
-    pub fn is_newer_than(&self, file: &File) -> Result<bool, io::Error> {
-        let modified_time = self.last_modified()?;
-        let oldest_modified_time = file.last_modified()?;
-        let bool = modified_time > oldest_modified_time;
-        Ok(bool)
-    }
-
-    pub fn is_older_than(&self, file: &File) -> Result<bool, io::Error> {
-        let modified_time = self.last_modified()?;
-        // If the file we're comparing against doesn't exist, then the result of the comparision is
-        // considered true. See comments on the newest_file option in config.rs for more details.
-        match file.last_modified_without_default() {
-            Ok(newest_modified_time) => Ok(modified_time < newest_modified_time),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
-            Err(error) => Err(error),
+    /// Fetch file metadata once, returning `Ok(None)` if the path does not exist.
+    pub fn metadata_if_exists(&self) -> Result<Option<Metadata>, io::Error> {
+        match fs::metadata(&self.path_buf) {
+            Ok(meta) => Ok(Some(meta)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
         }
     }
 
-    pub fn is_pipe(&self) -> Result<bool, io::Error> {
-        fn is_pipe(metadata: Metadata) -> bool {
-            metadata.file_type().is_fifo()
+    pub fn is_block_special(meta: &Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            meta.file_type().is_block_device()
         }
-        self.path_buf.metadata().map(is_pipe)
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            false
+        }
     }
 
-    /// Check if a unix file has any readable bit set (user, group, or other).
-    /// See: https://en.wikipedia.org/wiki/File-system_permissions#Numeric_notation
-    /// See: https://en.wikipedia.org/wiki/Bitwise_operation#AND
-    pub fn is_readable(&self) -> Result<bool, io::Error> {
-        fn is_readable(mode: u32) -> bool {
-            mode & 0o444 != 0
+    pub fn is_character_special(meta: &Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            meta.file_type().is_char_device()
         }
-        self.mode().map(is_readable)
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            false
+        }
     }
 
-    pub fn has_size_greater_than_zero(&self) -> Result<bool, io::Error> {
-        fn has_size_greater_than_zero(metadata: Metadata) -> bool {
-            let len = metadata.len();
-            len > 0
+    pub fn is_pipe(meta: &Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            meta.file_type().is_fifo()
         }
-        self.metadata().map(has_size_greater_than_zero)
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            false
+        }
+    }
+
+    /// Check if the file has the set-group-ID bit set.
+    pub fn has_set_group_id(meta: &Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            meta.permissions().mode() & 0o2000 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            false
+        }
     }
 
     /// Check if the file has the set-user-ID bit set.
-    /// See: https://stackoverflow.com/a/50045872/8732788
-    /// See: https://en.wikipedia.org/wiki/Setuid
-    pub fn has_set_user_id(&self) -> Result<bool, io::Error> {
-        fn has_set_user_id(mode: u32) -> bool {
-            mode & 0o4000 != 0
+    pub fn has_set_user_id(meta: &Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            meta.permissions().mode() & 0o4000 != 0
         }
-        self.mode().map(has_set_user_id)
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            false
+        }
     }
 
-    /// Check if the file has any writable bit set (user, group, or other).
-    /// See: https://en.wikipedia.org/wiki/File-system_permissions#Numeric_notation
-    /// See: https://en.wikipedia.org/wiki/Bitwise_operation#AND
-    pub fn is_writable(&self) -> Result<bool, io::Error> {
-        fn is_writable(mode: u32) -> bool {
-            mode & 0o222 != 0
-        }
-        self.mode().map(is_writable)
+    pub fn has_size_greater_than_zero(meta: &Metadata) -> bool {
+        meta.len() > 0
     }
 
-    /// Check if the file has any executable bit set (user, group, or other).
-    /// See: https://en.wikipedia.org/wiki/File-system_permissions#Numeric_notation
-    /// See: https://en.wikipedia.org/wiki/Bitwise_operation#AND
-    pub fn is_executable(&self) -> Result<bool, io::Error> {
-        fn is_executable(mode: u32) -> bool {
-            mode & 0o111 != 0
+    /// Check if the file is readable by the current user.
+    pub fn is_readable(&self, meta: &Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            let _ = meta;
+            rustix::fs::access(
+                self.path_buf.as_os_str().as_bytes(),
+                rustix::fs::Access::READ_OK,
+            )
+            .is_ok()
         }
-        self.mode().map(is_executable)
+        #[cfg(not(unix))]
+        {
+            let _ = meta;
+            true
+        }
+    }
+
+    /// Check if the file is writable by the current user.
+    pub fn is_writable(&self, meta: &Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            let _ = meta;
+            rustix::fs::access(
+                self.path_buf.as_os_str().as_bytes(),
+                rustix::fs::Access::WRITE_OK,
+            )
+            .is_ok()
+        }
+        #[cfg(not(unix))]
+        {
+            !meta.permissions().readonly()
+        }
+    }
+
+    /// Check if the file is executable by the current user.
+    pub fn is_executable(&self, meta: &Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            let _ = meta;
+            rustix::fs::access(
+                self.path_buf.as_os_str().as_bytes(),
+                rustix::fs::Access::EXEC_OK,
+            )
+            .is_ok()
+        }
+        #[cfg(not(unix))]
+        {
+            meta.is_file()
+        }
     }
 
     pub fn clone_with_path_as_file_name(&self) -> Option<File> {
-        self.path_buf
-            .file_name()
-            .map(|os_str| PathBuf::from(os_str))
-            .map(|path_buf| File::new(path_buf))
+        self.path_buf.file_name().map(PathBuf::from).map(File::new)
     }
 
-    /// Return the file's last modification time.
-    ///
-    /// If a file does not exist, it's last modified time defaults to the unix epoch. This is
-    /// effectively a lower bound and is consistent with the behavior of GNU coreutils' test. See
-    /// comments in config.rs for more details.
-    fn last_modified(&self) -> Result<SystemTime, io::Error> {
-        let result = self.last_modified_without_default();
-        match result {
-            Ok(system_time) => Ok(system_time),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(SystemTime::UNIX_EPOCH),
-            Err(error) => Err(error),
+    /// Return the reference file's modification time for `-n` (defaults to UNIX_EPOCH if missing).
+    pub fn last_modified_for_oldest(&self) -> Result<SystemTime, io::Error> {
+        match self.metadata_if_exists()? {
+            Some(meta) => meta.modified(),
+            None => Ok(SystemTime::UNIX_EPOCH),
         }
     }
 
-    /// Return the file's last modification time without a default for non-existing files.
-    fn last_modified_without_default(&self) -> Result<SystemTime, io::Error> {
-        self.path_buf.metadata()?.modified()
-    }
-
-    fn metadata(&self) -> Result<Metadata, io::Error> {
-        self.path_buf.metadata()
-    }
-
-    fn mode(&self) -> Result<u32, io::Error> {
-        fn metadata_to_mode(metadata: Metadata) -> u32 {
-            metadata.permissions().mode()
+    /// Return the reference file's modification time for `-o` (`None` if missing).
+    pub fn last_modified_for_newest(&self) -> Result<Option<SystemTime>, io::Error> {
+        match self.metadata_if_exists()? {
+            Some(meta) => meta.modified().map(Some),
+            None => Ok(None),
         }
-        self.metadata().map(metadata_to_mode)
     }
 }
 
 impl Display for File {
-    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), FmtError> {
-        let display = self.path_buf.display();
-        write!(f, "{display}")
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.path_buf.display())
     }
 }
 
@@ -227,7 +218,6 @@ impl FromStr for File {
     type Err = std::convert::Infallible;
 
     fn from_str(str: &str) -> Result<Self, Self::Err> {
-        let result = PathBuf::from_str(str);
-        result.map(&File::new)
+        PathBuf::from_str(str).map(File::new)
     }
 }

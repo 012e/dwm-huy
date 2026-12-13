@@ -131,15 +131,6 @@ pub fn is_executable(path: &Path) -> bool {
     rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
 }
 
-/// Locale check: pure-Rust UTF-8 handling does not depend on C `setlocale`.
-pub fn set_locale_ctype() -> bool {
-    true
-}
-
-/// Process signal setup: detached children are reaped safely via [`ChildReaper`] without
-/// altering process-global `SIGCHLD`, so synchronous child waits remain thread-safe.
-pub fn setup_sigchld() {}
-
 struct ChildReaper {
     children: Mutex<Vec<Child>>,
     wake: Condvar,

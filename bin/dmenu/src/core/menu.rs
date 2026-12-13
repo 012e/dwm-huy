@@ -205,10 +205,7 @@ impl MenuState {
             0
         };
         let (x, y, w, bw) = compute_window_geometry(
-            mon.x,
-            mon.y,
-            mon.w,
-            mon.h,
+            mon,
             total_h,
             center,
             self.config.topbar,
@@ -382,6 +379,24 @@ impl MenuState {
         }
 
         self.items.cached_partitions = matched_partitions;
+
+        if !vertical && self.config.render_flex {
+            let (_, partition) =
+                Partition::decompose(&self.items.cached_partitions, self.items.curr);
+            if partition < self.items.cached_partitions.len() {
+                let leftover = self.items.cached_partitions[partition].leftover;
+                let inputw_desired = measurer.measure_text(&self.input) + self.lrpad;
+                if inputw_desired > self.inputw {
+                    let delta = inputw_desired - self.inputw - leftover;
+                    if delta < 0 {
+                        self.inputw = inputw_desired;
+                    } else {
+                        self.inputw = inputw_desired - delta;
+                    }
+                }
+            }
+        }
+
         true
     }
 
@@ -403,14 +418,13 @@ impl MenuState {
                 let mut item_iter = input.into_iter().peekable();
                 while let Some(item) = item_iter.next() {
                     let precomp_width = x;
-                    let leftover;
                     x += item.width;
                     let width_comp = if item_iter.peek().is_some() {
                         self.w - rangle_width
                     } else {
                         self.w
                     };
-                    leftover = width_comp - precomp_width;
+                    let leftover = width_comp - precomp_width;
                     if x > width_comp || self.config.render_default_width == DefaultWidth::Max {
                         let single_page_fits = partitions.is_empty()
                             && item_iter.peek().is_none()
@@ -453,14 +467,7 @@ impl MenuState {
         if clip.is_empty() {
             return;
         }
-        let added = clip.graphemes(true).count();
-        let old = std::mem::take(&mut self.input);
-        let mut iter = old.graphemes(true);
-        self.input = (&mut iter).take(self.cursor).collect();
-        self.input.push_str(&clip);
-        self.input.push_str(&iter.collect::<String>());
-        self.cursor += added;
-        self.items.curr = 0;
+        self.insert_text(&clip);
     }
 
     /// Handle a platform-independent key event, mutating state and returning what the host should do.
@@ -730,13 +737,7 @@ impl MenuState {
             }
             Key::Backspace => {
                 if self.cursor > 0 {
-                    let old = std::mem::take(&mut self.input);
-                    let mut iter = old.graphemes(true);
-                    self.input = (&mut iter).take(self.cursor - 1).collect();
-                    iter.next();
-                    self.input.push_str(&iter.collect::<String>());
-                    self.cursor -= 1;
-                    self.items.curr = 0;
+                    self.delete_grapheme_range(self.cursor - 1, self.cursor);
                     MenuAction::Redraw
                 } else {
                     MenuAction::None
@@ -745,12 +746,7 @@ impl MenuState {
             Key::Delete => {
                 let gcount = self.input.graphemes(true).count();
                 if self.cursor < gcount {
-                    let old = std::mem::take(&mut self.input);
-                    let mut iter = old.graphemes(true);
-                    self.input = (&mut iter).take(self.cursor).collect();
-                    iter.next();
-                    self.input.push_str(&iter.collect::<String>());
-                    self.items.curr = 0;
+                    self.delete_grapheme_range(self.cursor, self.cursor + 1);
                     MenuAction::Redraw
                 } else {
                     MenuAction::None
@@ -787,58 +783,42 @@ impl MenuState {
         self.items.curr = 0;
     }
 
-    fn delete_word_left(&mut self) {
+    fn delete_grapheme_range(&mut self, start: usize, end: usize) {
         let graphemes: Vec<&str> = self.input.graphemes(true).collect();
-        let mut idx = self.cursor.min(graphemes.len());
-        while idx > 0 && graphemes[idx - 1] == " " {
-            idx -= 1;
-        }
-        while idx > 0 && graphemes[idx - 1] != " " {
-            idx -= 1;
-        }
-        let mut new_input = String::with_capacity(self.input.len());
-        for g in &graphemes[..idx] {
-            new_input.push_str(g);
-        }
-        for g in &graphemes[self.cursor.min(graphemes.len())..] {
-            new_input.push_str(g);
-        }
-        self.input = new_input;
-        self.cursor = idx;
-        self.items.curr = 0;
-    }
-
-    fn delete_word_right(&mut self) {
-        let graphemes: Vec<&str> = self.input.graphemes(true).collect();
-        let start = self.cursor.min(graphemes.len());
-        let mut idx = start;
-        while idx < graphemes.len() && graphemes[idx] == " " {
-            idx += 1;
-        }
-        while idx < graphemes.len() && graphemes[idx] != " " {
-            idx += 1;
+        let start = start.min(graphemes.len());
+        let end = end.min(graphemes.len());
+        if start >= end {
+            return;
         }
         let mut new_input = String::with_capacity(self.input.len());
         for g in &graphemes[..start] {
             new_input.push_str(g);
         }
-        for g in &graphemes[idx..] {
+        for g in &graphemes[end..] {
             new_input.push_str(g);
         }
         self.input = new_input;
+        self.cursor = start;
         self.items.curr = 0;
+    }
+
+    fn delete_word_left(&mut self) {
+        let graphemes: Vec<&str> = self.input.graphemes(true).collect();
+        let end = self.cursor.min(graphemes.len());
+        let start = prev_word_boundary(&graphemes, end);
+        self.delete_grapheme_range(start, end);
+    }
+
+    fn delete_word_right(&mut self) {
+        let graphemes: Vec<&str> = self.input.graphemes(true).collect();
+        let start = self.cursor.min(graphemes.len());
+        let end = next_word_boundary(&graphemes, start);
+        self.delete_grapheme_range(start, end);
     }
 
     fn move_word_left(&mut self) {
         let graphemes: Vec<&str> = self.input.graphemes(true).collect();
-        let mut idx = self.cursor.min(graphemes.len());
-        while idx > 0 && graphemes[idx - 1] == " " {
-            idx -= 1;
-        }
-        while idx > 0 && graphemes[idx - 1] != " " {
-            idx -= 1;
-        }
-        self.cursor = idx;
+        self.cursor = prev_word_boundary(&graphemes, self.cursor);
     }
 
     fn accept_ghost_full(&mut self) {
@@ -868,15 +848,30 @@ impl MenuState {
 
     fn move_word_right(&mut self) {
         let graphemes: Vec<&str> = self.input.graphemes(true).collect();
-        let mut idx = self.cursor.min(graphemes.len());
-        while idx < graphemes.len() && graphemes[idx] == " " {
-            idx += 1;
-        }
-        while idx < graphemes.len() && graphemes[idx] != " " {
-            idx += 1;
-        }
-        self.cursor = idx;
+        self.cursor = next_word_boundary(&graphemes, self.cursor);
     }
+}
+
+fn prev_word_boundary(graphemes: &[&str], cursor: usize) -> usize {
+    let mut idx = cursor.min(graphemes.len());
+    while idx > 0 && graphemes[idx - 1] == " " {
+        idx -= 1;
+    }
+    while idx > 0 && graphemes[idx - 1] != " " {
+        idx -= 1;
+    }
+    idx
+}
+
+fn next_word_boundary(graphemes: &[&str], cursor: usize) -> usize {
+    let mut idx = cursor.min(graphemes.len());
+    while idx < graphemes.len() && graphemes[idx] == " " {
+        idx += 1;
+    }
+    while idx < graphemes.len() && graphemes[idx] != " " {
+        idx += 1;
+    }
+    idx
 }
 
 #[cfg(test)]
@@ -896,9 +891,11 @@ mod tests {
     }
 
     fn make_state(entries: &[&str]) -> MenuState {
-        let mut cfg = Config::default();
-        cfg.history_enabled = false;
-        cfg.case_sensitive = false;
+        let cfg = Config {
+            history_enabled: false,
+            case_sensitive: false,
+            ..Default::default()
+        };
         let mut m = FixedMeasurer;
         let mut state = MenuState::new(cfg, m.font_height());
         let items = entries
@@ -980,8 +977,10 @@ mod tests {
     #[test]
     fn app_launch_item_emits_launch_action() {
         let mut m = FixedMeasurer;
-        let mut cfg = Config::default();
-        cfg.history_enabled = false;
+        let cfg = Config {
+            history_enabled: false,
+            ..Default::default()
+        };
         let mut state = MenuState::new(cfg, m.font_height());
         state.set_items(vec![Item::app(
             "Notepad".to_owned(),

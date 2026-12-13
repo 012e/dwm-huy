@@ -6,19 +6,22 @@ if ! command -v pamixer >/dev/null 2>&1; then
   exit 1
 fi
 
-volume_info() {
-  local volume muted
+read_volume_state() {
   volume=$(pamixer --get-volume)
   muted=$(pamixer --get-mute)
+}
+
+print_volume_info() {
   if [[ "$muted" == "true" ]]; then
     echo "muted"
-    return 0
+  else
+    echo "$volume"
   fi
-  echo "$volume"
 }
 
 if [[ $# -eq 0 ]]; then
-  volume_info
+  read_volume_state
+  print_volume_info
   exit 0
 fi
 
@@ -26,20 +29,16 @@ action=$1
 case "$action" in
   up)
     pamixer --increase 5 --allow-boost
-    volume_info
     ;;
   down)
     pamixer --decrease 5 --allow-boost
-    volume_info
     ;;
   reset)
     pamixer --unmute
     pamixer --set-volume 100
-    volume_info
     ;;
   toggle)
     pamixer --toggle-mute
-    volume_info
     ;;
   *)
     echo "Usage: $(basename "$0") [up|down|reset|toggle]" >&2
@@ -47,10 +46,13 @@ case "$action" in
     ;;
 esac
 
+read_volume_state
+print_volume_info
+
 if command -v dunstify >/dev/null 2>&1; then
-  if [[ "$(pamixer --get-mute)" == "true" ]]; then
-    dunstify -a progress_bar -t 1000 -h string:x-dunst-stack-tag:volume -h int:value:"$(pamixer --get-volume)" "Volume" --hints="string:hlcolor:#cc241d"
+  if [[ "$muted" == "true" ]]; then
+    dunstify -a progress_bar -t 1000 -h string:x-dunst-stack-tag:volume -h int:value:"$volume" "Volume" --hints="string:hlcolor:#cc241d"
   else
-    dunstify -a progress_bar -t 1000 -h string:x-dunst-stack-tag:volume -h int:value:"$(pamixer --get-volume)" "Volume"
+    dunstify -a progress_bar -t 1000 -h string:x-dunst-stack-tag:volume -h int:value:"$volume" "Volume"
   fi
 fi

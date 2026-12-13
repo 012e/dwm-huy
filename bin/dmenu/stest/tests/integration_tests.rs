@@ -22,14 +22,14 @@ use stest::App;
 /// file exists, both with and without the exists option (-e) being explicitly configured. See
 /// comments on this option in config.rs for more details.
 #[test]
-fn test() -> () {
+fn test() {
     let config = EMPTY.clone();
     let (actual, expected) = set_up_test(config, "set-up-file", "set-up-nonexisting-file");
     assert_eq!(actual, expected);
 }
 
 #[test]
-fn test_hidden_file() -> () {
+fn test_hidden_file() {
     let config = {
         let mut config = EMPTY.clone();
         config.requires_each_file_is_hidden = true;
@@ -40,7 +40,7 @@ fn test_hidden_file() -> () {
 }
 
 #[test]
-fn test_block_special_file() -> () {
+fn test_block_special_file() {
     let config = {
         let mut config = EMPTY.clone();
         config.requires_each_file_is_block_special = true;
@@ -51,7 +51,7 @@ fn test_block_special_file() -> () {
 }
 
 #[test]
-fn test_character_special_file() -> () {
+fn test_character_special_file() {
     let config = {
         let mut config = EMPTY.clone();
         config.requires_each_file_is_character_special = true;
@@ -62,7 +62,7 @@ fn test_character_special_file() -> () {
 }
 
 #[test]
-fn test_directory() -> () {
+fn test_directory() {
     let config = {
         let mut config = EMPTY.clone();
         config.requires_each_file_is_directory = true;
@@ -73,7 +73,7 @@ fn test_directory() -> () {
 }
 
 #[test]
-fn test_exists() -> () {
+fn test_exists() {
     let config = {
         let mut config = EMPTY.clone();
         config.requires_each_file_exists = true;
@@ -84,7 +84,7 @@ fn test_exists() -> () {
 }
 
 #[test]
-fn test_file() -> () {
+fn test_file() {
     let config = {
         let mut config = EMPTY.clone();
         config.requires_each_file_is_file = true;
@@ -95,7 +95,7 @@ fn test_file() -> () {
 }
 
 #[test]
-fn test_set_group_id_file() -> () {
+fn test_set_group_id_file() {
     let config = {
         let mut config = EMPTY.clone();
         config.requires_each_file_has_set_group_id = true;
@@ -106,7 +106,7 @@ fn test_set_group_id_file() -> () {
 }
 
 #[test]
-fn test_symbolic_link() -> () {
+fn test_symbolic_link() {
     let config = {
         let mut config = EMPTY.clone();
         config.requires_each_file_is_symbolic_link = true;
@@ -117,15 +117,14 @@ fn test_symbolic_link() -> () {
 }
 
 #[test]
-fn test_contents_of_directories() -> () {
+fn test_contents_of_directories() {
     let (input, output) = {
         let directory = run_script("set-up-directory-with-contents");
         let contents = {
             directory
                 .clone()
                 .into_iter()
-                .map(|file| file.read_directory().unwrap())
-                .flatten()
+                .flat_map(|file| file.read_directory().unwrap())
                 .map(|f| f.clone_with_path_as_file_name().unwrap())
                 .collect()
         };
@@ -154,7 +153,49 @@ fn test_contents_of_directories() -> () {
 }
 
 #[test]
-fn test_newer_than_oldest_file() -> () {
+fn test_contents_of_directories_skips_missing_and_unreadable() {
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = std::env::temp_dir().join(format!("stest-skip-dirs-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let good_dir = base.join("good");
+    let unreadable_dir = base.join("unreadable");
+    let missing_dir = base.join("does-not-exist");
+
+    fs::create_dir_all(&good_dir).unwrap();
+    fs::create_dir_all(&unreadable_dir).unwrap();
+    fs::write(good_dir.join("hello.txt"), b"ok").unwrap();
+
+    #[cfg(unix)]
+    fs::set_permissions(&unreadable_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let mut config = EMPTY.clone();
+    config.test_contents_of_directories = true;
+    config.files = vec![
+        File::new(missing_dir),
+        File::new(unreadable_dir.clone()),
+        File::new(good_dir),
+    ];
+
+    let mut stdin: &[u8] = &[];
+    let mut stdout: Vec<u8> = vec![];
+    let result = App::new(config).run(&mut stdin, &mut stdout);
+
+    #[cfg(unix)]
+    let _ = fs::set_permissions(&unreadable_dir, fs::Permissions::from_mode(0o755));
+    let _ = fs::remove_dir_all(&base);
+
+    assert!(result.unwrap());
+    assert_eq!(
+        stdout.to_files(),
+        vec![File::new(PathBuf::from("hello.txt"))]
+    );
+}
+
+#[test]
+fn test_newer_than_oldest_file() {
     let negative_case = run_script("set-up-file");
     let mut oldest_file = run_script("set-up-file");
     let positive_case = run_script("set-up-file");
@@ -188,7 +229,7 @@ fn test_newer_than_oldest_file() -> () {
 /// This test expects stest to ignore the newer than check when passed a file that does not exist.
 /// See comments on this option in config.rs for more details.
 #[test]
-fn test_newer_than_oldest_file_that_does_not_exist() -> () {
+fn test_newer_than_oldest_file_that_does_not_exist() {
     let positive_case_1 = run_script("set-up-file");
     let mut oldest_file = run_script("set-up-nonexisting-file");
     let positive_case_2 = run_script("set-up-file");
@@ -221,7 +262,7 @@ fn test_newer_than_oldest_file_that_does_not_exist() -> () {
 }
 
 #[test]
-fn test_older_than_newest_file() -> () {
+fn test_older_than_newest_file() {
     let positive_case = run_script("set-up-file");
     let mut newest_file = run_script("set-up-file");
     let negative_case = run_script("set-up-file");
@@ -255,7 +296,7 @@ fn test_older_than_newest_file() -> () {
 /// This test expects stest to ignore the older than check when passed a file that does not exist.
 /// See comments on this option in config.rs for more details.
 #[test]
-fn test_older_than_newest_file_that_does_not_exist() -> () {
+fn test_older_than_newest_file_that_does_not_exist() {
     let positive_case_1 = run_script("set-up-file");
     let mut newest_file = run_script("set-up-nonexisting-file");
     let positive_case_2 = run_script("set-up-file");
@@ -288,7 +329,7 @@ fn test_older_than_newest_file_that_does_not_exist() -> () {
 }
 
 #[test]
-fn test_pipe_file() -> () {
+fn test_pipe_file() {
     let config = {
         let mut config = EMPTY.clone();
         config.requires_each_file_is_pipe = true;
@@ -299,7 +340,7 @@ fn test_pipe_file() -> () {
 }
 
 #[test]
-fn test_readable_file() -> () {
+fn test_readable_file() {
     let config = {
         let mut config = EMPTY.clone();
         config.requires_each_file_is_readable = true;
@@ -310,7 +351,7 @@ fn test_readable_file() -> () {
 }
 
 #[test]
-fn test_nonempty_file() -> () {
+fn test_nonempty_file() {
     let config = {
         let mut config = EMPTY.clone();
         config.requires_each_file_has_size_greater_than_zero = true;
@@ -321,7 +362,7 @@ fn test_nonempty_file() -> () {
 }
 
 #[test]
-fn test_set_user_id_file() -> () {
+fn test_set_user_id_file() {
     let config = {
         let mut config = EMPTY.clone();
         config.requires_each_file_has_set_user_id = true;
@@ -337,7 +378,7 @@ fn test_set_user_id_file() -> () {
 /// file exists, both with and without the exists option (-e) being explicitly configured. See
 /// comments on the requires_each_file_exists option in config.rs for more details.
 #[test]
-fn test_inverted() -> () {
+fn test_inverted() {
     let config = {
         let mut config = EMPTY.clone();
         config.has_inverted_tests = true;
@@ -348,7 +389,7 @@ fn test_inverted() -> () {
 }
 
 #[test]
-fn test_writable_file() -> () {
+fn test_writable_file() {
     let config = {
         let mut config = EMPTY.clone();
         config.requires_each_file_is_writable = true;
@@ -359,7 +400,7 @@ fn test_writable_file() -> () {
 }
 
 #[test]
-fn test_executable_file() -> () {
+fn test_executable_file() {
     let config = {
         let mut config = EMPTY.clone();
         config.requires_each_file_is_executable = true;
@@ -400,7 +441,7 @@ struct StestResult {
 
 impl StestResult {
     fn new(result: Result<bool, io::Error>, stdout: Vec<File>) -> Self {
-        let result = result.map_err(|io_error| IOErrorWithPartialEq(io_error));
+        let result = result.map_err(IOErrorWithPartialEq);
         StestResult { result, stdout }
     }
 }
@@ -411,7 +452,7 @@ impl StestResult {
 /// all equivalent.
 /// See: https://users.rust-lang.org/t/help-understanding-io-error-and-lack-of-partialeq/13212/2
 #[derive(Debug)]
-struct IOErrorWithPartialEq(io::Error);
+struct IOErrorWithPartialEq(#[allow(dead_code)] io::Error);
 
 impl PartialEq for IOErrorWithPartialEq {
     fn eq(&self, _other: &Self) -> bool {
@@ -497,28 +538,6 @@ impl ToFiles for Vec<u8> {
         let str = str::from_utf8(slice).unwrap();
         // Note, we trim the final newline before splitting.
         let vec: Vec<&str> = str.trim_end().split('\n').collect();
-        vec.into_iter()
-            .map(|str| PathBuf::from(str))
-            .map(|path_buf| File::new(path_buf))
-            .collect()
-    }
-}
-
-trait ToBytes {
-    fn to_bytes(&self) -> Vec<u8>;
-}
-
-impl ToBytes for Vec<File> {
-    fn to_bytes(&self) -> Vec<u8> {
-        self.into_iter()
-            .map(|file| {
-                let mut string = file.to_string();
-                // Note, this appends a newline at the end of the list of files.
-                string.push('\n');
-                string
-            })
-            .map(|string| string.into_bytes())
-            .flatten()
-            .collect()
+        vec.into_iter().map(PathBuf::from).map(File::new).collect()
     }
 }

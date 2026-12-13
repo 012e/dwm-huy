@@ -85,8 +85,39 @@ pub struct ButtonBind {
     pub action: Action,
 }
 
+/// Floating window geometry specification in a [`Rule`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum FloatGeom {
+    /// Unspecified (preserve window's requested geometry).
+    #[default]
+    None,
+    /// Fixed pixel coordinates relative to the target monitor's origin `(mx, my)`.
+    Fixed { x: i32, y: i32, w: i32, h: i32 },
+    /// Centered fraction of the target monitor's dimensions `(mw, mh)`.
+    CenteredFraction { w_frac: f64, h_frac: f64 },
+}
+
+impl FloatGeom {
+    /// Resolve monitor-relative `(x, y, w, h)` for a monitor of size `(mw, mh)`.
+    pub fn resolve(self, mw: i32, mh: i32) -> Option<(i32, i32, i32, i32)> {
+        match self {
+            Self::None => None,
+            Self::Fixed { x, y, w, h } => Some((x, y, w, h)),
+            Self::CenteredFraction { w_frac, h_frac } => {
+                let fx =
+                    crate::util::float_to_nonneg_int((mw as f64 - mw as f64 * w_frac) / 2.0 + 0.5);
+                let fy =
+                    crate::util::float_to_nonneg_int((mh as f64 - mh as f64 * h_frac) / 2.0 + 0.5);
+                let fw = (mw - fx * 2).max(1);
+                let fh = (mh - fy * 2).max(1);
+                Some((fx, fy, fw, fh))
+            }
+        }
+    }
+}
+
 /// Client matching rule (substring matching on class / instance / title).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Rule {
     pub cls: Option<String>,
     pub instance_name: Option<String>,
@@ -94,10 +125,7 @@ pub struct Rule {
     pub tags: u32,
     pub is_floating: bool,
     pub monitor: i32,
-    pub float_x: i32,
-    pub float_y: i32,
-    pub float_w: i32,
-    pub float_h: i32,
+    pub float_geom: FloatGeom,
     pub float_border_px: i32,
 }
 
@@ -117,7 +145,6 @@ pub struct Pertag {
     pub mfacts: Vec<f64>,
     pub sellts: Vec<bool>,
     pub ltidxs: Vec<(LayoutKind, LayoutKind)>,
-    pub showbars: Vec<bool>,
 }
 
 impl Default for Pertag {
@@ -129,7 +156,6 @@ impl Default for Pertag {
             mfacts: vec![0.55; 11],
             sellts: vec![false; 11],
             ltidxs: vec![(LayoutKind::Tile, LayoutKind::Floating); 11],
-            showbars: vec![true; 11],
         }
     }
 }
@@ -183,7 +209,52 @@ impl Pertag {
     }
 }
 
-/// Managed X11 client window (or systray icon entry).
+/// Embedded XEmbed system tray icon.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SystrayIcon {
+    pub win: Window,
+    pub mon: MonId,
+    pub x: i32,
+    pub w: i32,
+    pub h: i32,
+    pub mapped: bool,
+    pub basew: i32,
+    pub baseh: i32,
+    pub incw: i32,
+    pub inch: i32,
+    pub maxw: i32,
+    pub maxh: i32,
+    pub minw: i32,
+    pub minh: i32,
+    pub mina: f64,
+    pub maxa: f64,
+}
+
+impl SystrayIcon {
+    /// Construct a new mapped [`SystrayIcon`] with initial geometry `(w, h)` on `mon`.
+    pub fn new(win: Window, mon: MonId, w: i32, h: i32) -> Self {
+        Self {
+            win,
+            mon,
+            x: 0,
+            w,
+            h,
+            mapped: true,
+            basew: 0,
+            baseh: 0,
+            incw: 0,
+            inch: 0,
+            maxw: 0,
+            maxh: 0,
+            minw: 0,
+            minh: 0,
+            mina: 0.0,
+            maxa: 0.0,
+        }
+    }
+}
+
+/// Managed X11 client window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Client {
     pub win: Window,

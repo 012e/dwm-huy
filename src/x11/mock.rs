@@ -734,8 +734,12 @@ impl X11Backend for MockBackend {
         self.events.pop_front()
     }
 
-    fn mask_event(&mut self, _mask: u64) -> Option<XEvent> {
-        self.mask_events.pop_front()
+    fn mask_event(&mut self, mask: u64) -> Option<XEvent> {
+        let idx = self
+            .mask_events
+            .iter()
+            .position(|ev| crate::x11::event_matches_mask(ev, mask))?;
+        self.mask_events.remove(idx)
     }
 
     fn drain_enter_notify(&mut self) {

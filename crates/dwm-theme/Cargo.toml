@@ -1,0 +1,13 @@
+[package]
+name = "dwm-theme"
+version = "0.1.0"
+edition = "2024"
+description = "Shared dwm-huy theme constants (fonts and color schemes)"
+license = "GPL-3.0-only"
+repository = "https://github.com/012e/dwm-huy"
+
+[lints]
+workspace = true
+
+[package.metadata.dist]
+dist = false

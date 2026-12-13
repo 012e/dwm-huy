@@ -15,7 +15,7 @@ use crate::render::Canvas;
 /// outer `state.border_width` frame on all 4 sides and menu content is offset by `border_width`.
 /// When `false` (e.g. X11 where the X window border draws the frame), content starts at `(0, 0)`.
 pub fn render_menu(
-    state: &mut MenuState,
+    state: &MenuState,
     fonts: &mut FontEngine,
     canvas: &mut Canvas,
     draw_outer_border: bool,
@@ -31,7 +31,8 @@ pub fn render_menu(
     let total_h = (state.h.max(1) as u32) + 2 * bw;
     canvas.resize(total_w, total_h);
 
-    let matches = state.update_matches(fonts);
+    let matches = !state.items.cached_partitions.is_empty();
+    let mut input_w = state.inputw;
 
     let norm = state.config.scheme(SchemeNorm);
     let sel = state.config.scheme(SchemeSel);
@@ -150,24 +151,12 @@ pub fn render_menu(
                     let rangle_w = fonts.measure_text(">") + state.lrpad;
                     let leftover = state.items.cached_partitions[partition].leftover;
 
-                    if state.config.render_flex {
-                        let inputw_desired = fonts.measure_text(&state.input) + state.lrpad;
-                        if inputw_desired > state.inputw {
-                            let delta = inputw_desired - state.inputw - leftover;
-                            if delta < 0 {
-                                state.inputw = inputw_desired;
-                            } else {
-                                state.inputw = inputw_desired - delta;
-                            }
-                        }
-                    }
-
                     let mut coord = if state.config.render_rightalign {
                         leftover
                     } else {
                         0
                     };
-                    coord += state.promptw + state.inputw;
+                    coord += state.promptw + input_w;
 
                     if partition > 0 {
                         let (next_x, _) = fonts.draw_text(
@@ -184,7 +173,7 @@ pub fn render_menu(
                         );
                         coord = next_x - ox;
                         if state.config.render_default_width == DefaultWidth::Max {
-                            state.inputw += state.lrpad / 2;
+                            input_w += state.lrpad / 2;
                         }
                     } else if state.config.render_default_width == DefaultWidth::Items {
                         coord += langle_w;
@@ -246,7 +235,7 @@ pub fn render_menu(
     } else if state.config.render_overrun {
         (fonts.measure_text(&state.input) + state.lrpad).min((state.w - x).max(0))
     } else {
-        state.inputw.max(0)
+        input_w.max(0)
     };
     let input_lpad = if vertical && !state.config.prompt.is_empty() {
         0

@@ -2,6 +2,8 @@
 //! and our pure-Rust [`Drw`] (`fontdb` + `swash`) drawing engine.
 
 use std::collections::VecDeque;
+use std::io::Read;
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,6 +30,7 @@ use crate::x11::drw::{ColorScheme, Drw};
 use crate::x11::{
     Atom, ColorSchemeId, Cursor, CursorKind, ErrorHandlerMode, KeySym, NextEvent, Pixel, RawRect,
     Window, WindowAttributes, WmHints, WmNormalHints, X11Backend, X11Error, XEvent,
+    event_matches_mask,
 };
 
 // Core X11 protocol request opcodes from <X11/Xproto.h>.
@@ -161,28 +164,6 @@ pub fn decode_x11rb_event(ev: Event) -> Option<XEvent> {
     Some(decoded)
 }
 
-fn event_matches_mask(ev: &XEvent, mask: u64) -> bool {
-    match ev {
-        XEvent::ButtonPress { .. } => (mask & BUTTON_PRESS_MASK) != 0,
-        XEvent::ButtonRelease { .. } => (mask & BUTTON_RELEASE_MASK) != 0,
-        XEvent::MotionNotify { .. } => (mask & POINTER_MOTION_MASK) != 0,
-        XEvent::Expose { .. } => (mask & EXPOSURE_MASK) != 0,
-        XEvent::ConfigureRequest { .. } | XEvent::MapRequest { .. } => {
-            (mask & SUBSTRUCTURE_REDIRECT_MASK) != 0
-        }
-        XEvent::ResizeRequest { .. } => (mask & RESIZE_REDIRECT_MASK) != 0,
-        XEvent::EnterNotify { .. } => (mask & ENTER_WINDOW_MASK) != 0,
-        XEvent::PropertyNotify { .. } => (mask & PROPERTY_CHANGE_MASK) != 0,
-        XEvent::FocusIn { .. } => (mask & FOCUS_CHANGE_MASK) != 0,
-        XEvent::ConfigureNotify { .. }
-        | XEvent::DestroyNotify { .. }
-        | XEvent::UnmapNotify { .. } => {
-            (mask & (STRUCTURE_NOTIFY_MASK | SUBSTRUCTURE_NOTIFY_MASK)) != 0
-        }
-        _ => false,
-    }
-}
-
 fn is_ignored_x11_error(err: &ProtocolX11Error) -> bool {
     let req = err.major_opcode;
     let kind = err.error_kind;
@@ -239,6 +220,7 @@ pub struct X11rbBackend {
     modmap_per_mod: usize,
     modmap_keycodes: Vec<u8>,
     modmap_cached: bool,
+    wake_stream: Option<UnixStream>,
 }
 
 impl X11rbBackend {
@@ -264,12 +246,11 @@ impl X11rbBackend {
             if let Ok(cookie) = conn.change_window_attributes(screen.root, &aux)
                 && cookie.check().is_err()
             {
-                eprintln!("dwm: another window manager is already running");
-                std::process::exit(1);
+                return Err(X11Error::AnotherWmRunning);
             }
         }
 
-        let mut drw = Drw::create(Arc::clone(&conn), screen_num, root, sw, sh);
+        let mut drw = Drw::create(Arc::clone(&conn), screen_num, root, sw, sh)?;
 
         // Pipeline cursor creation, WM_PROTOCOLS intern, and keyboard mapping fetch
         // before font loading so the X server processes them while we read font bytes.
@@ -348,6 +329,7 @@ impl X11rbBackend {
             modmap_per_mod,
             modmap_keycodes,
             modmap_cached,
+            wake_stream: None,
         };
         let _ = backend.conn.flush();
         Ok(backend)
@@ -379,17 +361,11 @@ impl X11rbBackend {
         }
     }
 
-    /// Locale check: pure-Rust UTF-8 handling does not depend on Xlib locale tables.
-    pub fn supports_locale() -> bool {
-        true
-    }
-
     fn handle_protocol_error(&self, err: &ProtocolX11Error) {
         match self.error_mode {
             ErrorHandlerMode::Dummy => {}
             ErrorHandlerMode::Start => {
                 eprintln!("dwm: another window manager is already running");
-                std::process::exit(1);
             }
             ErrorHandlerMode::Normal => {
                 if !is_ignored_x11_error(err) {
@@ -1261,19 +1237,23 @@ impl X11Backend for X11rbBackend {
         }
     }
 
+    fn set_wake_stream(&mut self, stream: Option<UnixStream>) {
+        self.wake_stream = stream;
+    }
+
     fn next_event_timeout(&mut self, timeout: Option<Duration>) -> NextEvent {
         let _ = self.conn.flush();
         if let Some(ev) = self.pending_events.pop_front() {
             return NextEvent::Event(ev);
         }
-        let Some(timeout) = timeout else {
+        if timeout.is_none() && self.wake_stream.is_none() {
             return match self.next_event() {
                 Some(ev) => NextEvent::Event(ev),
                 None => NextEvent::Closed,
             };
-        };
+        }
 
-        let deadline = Instant::now() + timeout;
+        let deadline = timeout.map(|t| Instant::now() + t);
         loop {
             match self.conn.poll_for_event() {
                 Ok(Some(Event::Error(err))) => self.handle_protocol_error(&err),
@@ -1284,21 +1264,66 @@ impl X11Backend for X11rbBackend {
                 }
                 Err(_) => return NextEvent::Closed,
                 Ok(None) => {
-                    let rem = deadline.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        return NextEvent::Timeout;
-                    }
-                    let ts = Timespec {
-                        tv_sec: rem.as_secs() as i64,
-                        tv_nsec: i64::from(rem.subsec_nanos()),
+                    let ts = match deadline {
+                        Some(dl) => {
+                            let rem = dl.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                return NextEvent::Timeout;
+                            }
+                            Some(Timespec {
+                                tv_sec: rem.as_secs() as i64,
+                                tv_nsec: i64::from(rem.subsec_nanos()),
+                            })
+                        }
+                        None => None,
                     };
-                    let mut pfds = [PollFd::new(self.conn.stream(), PollFlags::IN)];
-                    match poll(&mut pfds, Some(&ts)) {
-                        Ok(0) => return NextEvent::Timeout,
-                        Ok(_) => {
-                            let revents = pfds[0].revents();
-                            if revents.intersects(PollFlags::ERR | PollFlags::NVAL) {
-                                return NextEvent::Closed;
+
+                    let poll_res = if let Some(wake) = self.wake_stream.as_ref() {
+                        let mut pfds = [
+                            PollFd::new(self.conn.stream(), PollFlags::IN),
+                            PollFd::new(wake, PollFlags::IN),
+                        ];
+                        match poll(&mut pfds, ts.as_ref()) {
+                            Ok(0) => Ok((false, false, false)),
+                            Ok(_) => {
+                                let x11_err = pfds[0]
+                                    .revents()
+                                    .intersects(PollFlags::ERR | PollFlags::NVAL);
+                                let x11_in = pfds[0].revents().contains(PollFlags::IN);
+                                let wake_in = pfds[1]
+                                    .revents()
+                                    .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR);
+                                Ok((x11_err, x11_in, wake_in))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        let mut pfds = [PollFd::new(self.conn.stream(), PollFlags::IN)];
+                        match poll(&mut pfds, ts.as_ref()) {
+                            Ok(0) => Ok((false, false, false)),
+                            Ok(_) => {
+                                let x11_err = pfds[0]
+                                    .revents()
+                                    .intersects(PollFlags::ERR | PollFlags::NVAL);
+                                let x11_in = pfds[0].revents().contains(PollFlags::IN);
+                                Ok((x11_err, x11_in, false))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    };
+
+                    match poll_res {
+                        Ok((true, _, _)) => return NextEvent::Closed,
+                        Ok((false, false, false)) => return NextEvent::Timeout,
+                        Ok((false, x11_in, wake_in)) => {
+                            if wake_in {
+                                if let Some(wake) = self.wake_stream.as_mut() {
+                                    let mut drain = [0u8; 64];
+                                    while matches!(wake.read(&mut drain), Ok(n) if n > 0) {}
+                                }
+                                if !x11_in {
+                                    return NextEvent::Wake;
+                                }
                             }
                         }
                         Err(e) if e == rustix::io::Errno::INTR => continue,

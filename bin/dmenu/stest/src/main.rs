@@ -1,5 +1,4 @@
 use clap::Parser;
-use std::io;
 use std::io::{stdin, stdout};
 use std::process::ExitCode;
 use stest::config::Config;
@@ -11,15 +10,12 @@ fn main() -> ExitCode {
     let config = Config::parse();
     let mut stdin = stdin().lock();
     let mut stdout = stdout().lock();
-    let result = App::new(config).run(&mut stdin, &mut stdout);
-    match result {
+    match App::new(config).run(&mut stdin, &mut stdout) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
-        Err(error) => match error {
-            io::Error { .. } => {
-                print!("{}", error);
-                ExitCode::FAILURE
-            }
-        },
+        Err(error) => {
+            eprintln!("stest: {error}");
+            ExitCode::from(2)
+        }
     }
 }

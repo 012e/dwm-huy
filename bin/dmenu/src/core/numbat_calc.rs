@@ -3,9 +3,9 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use numbat::module_importer::{BuiltinModuleImporter, ModuleImporter};
 use numbat::resolver::{CodeSource, ModulePath};
@@ -13,7 +13,6 @@ use numbat::value::Value;
 use numbat::{
     Context, FormatOptions, InterpreterResult, InterpreterSettings, NumbatError, TypeCheckError,
 };
-use regex::Regex;
 
 use crate::core::config::{default_cache_dir, replace_file};
 
@@ -33,7 +32,14 @@ unit vietnamese_dong: Money = EUR / exchange_rate("VND")
 "#;
 
 static CURRENCY_IDENTIFIERS: OnceLock<HashSet<String>> = OnceLock::new();
-static EXCHANGE_RATES_READY: OnceLock<bool> = OnceLock::new();
+static EXCHANGE_RATES_LOADED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn exchange_rates_are_fresh() -> bool {
+    let guard = EXCHANGE_RATES_LOADED_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.is_some_and(|loaded_at| loaded_at.elapsed() < RATES_CACHE_TTL)
+}
 
 /// Platform-agnostic callback invoked from the background worker thread when async exchange
 /// rates finish loading, waking the platform event loop.
@@ -209,8 +215,8 @@ impl NumbatEvaluator {
                                 }
                                 return EvalOutcome::None;
                             }
-                            if let Some(&already_ready) = EXCHANGE_RATES_READY.get() {
-                                let ok = already_ready && self.load_currency_modules_into_ctx();
+                            if exchange_rates_are_fresh() {
+                                let ok = self.load_currency_modules_into_ctx();
                                 self.currency_state = CurrencyState::Ready;
                                 if ok {
                                     return self.eval_after_currencies_loaded(input);
@@ -251,11 +257,20 @@ impl NumbatEvaluator {
     }
 
     fn install_rates_xml(&mut self, xml: &str) -> bool {
-        let ready = *EXCHANGE_RATES_READY.get_or_init(|| {
-            Context::set_exchange_rates(xml);
-            true
-        });
-        ready && self.load_currency_modules_into_ctx()
+        {
+            let mut guard = EXCHANGE_RATES_LOADED_AT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // `numbat::Context::set_exchange_rates` backs onto a process-global `OnceLock::set().unwrap()`
+            // and panics if called more than once per process. Only call it on the first install;
+            // subsequent TTL refreshes still update the on-disk cache and timestamp.
+            if guard.is_none() {
+                Context::set_exchange_rates(xml);
+            }
+            *guard = Some(Instant::now());
+        }
+        self.base_ctx = None;
+        self.load_currency_modules_into_ctx()
     }
 
     fn load_currency_modules_into_ctx(&mut self) -> bool {
@@ -385,8 +400,8 @@ fn write_cached_xml(path: &Path, xml: &str) {
         std::process::id()
     );
     let tmp_path = path.with_file_name(tmp_name);
-    if fs::write(&tmp_path, xml.as_bytes()).is_ok() {
-        let _ = replace_file(&tmp_path, path);
+    if fs::write(&tmp_path, xml.as_bytes()).is_err() || replace_file(&tmp_path, path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
 }
 
@@ -399,14 +414,74 @@ fn json_rates_to_ecb_xml(json: &str, section_key: &str) -> Option<String> {
     let brace_end = body.find('}')?;
     let object_body = &body[..brace_end];
 
-    let entry_re =
-        Regex::new(r#""([A-Za-z]{3})"\s*:\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)"#).ok()?;
-
     let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Cube>\n");
     let mut count = 0usize;
-    for caps in entry_re.captures_iter(object_body) {
-        let code = caps[1].to_ascii_uppercase();
-        let rate_str = &caps[2];
+    let bytes = object_body.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let key_start = i + 1;
+        if key_start + 4 > bytes.len()
+            || !bytes[key_start].is_ascii_alphabetic()
+            || !bytes[key_start + 1].is_ascii_alphabetic()
+            || !bytes[key_start + 2].is_ascii_alphabetic()
+            || bytes[key_start + 3] != b'"'
+        {
+            i += 1;
+            continue;
+        }
+        let code = object_body[key_start..key_start + 3].to_ascii_uppercase();
+        i = key_start + 4;
+
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b':' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start {
+            continue;
+        }
+        if i < bytes.len() && bytes[i] == b'.' {
+            let dot = i;
+            i += 1;
+            let frac_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == frac_start {
+                i = dot;
+            }
+        }
+        if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+            let exp_mark = i;
+            i += 1;
+            if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+                i += 1;
+            }
+            let exp_digits_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == exp_digits_start {
+                i = exp_mark;
+            }
+        }
+
+        let rate_str = &object_body[num_start..i];
         if let Ok(rate) = rate_str.parse::<f64>() {
             if rate.is_finite() && rate > 0.0 {
                 xml.push_str(&format!(

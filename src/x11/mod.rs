@@ -4,6 +4,7 @@ pub mod drw;
 pub mod mock;
 pub mod x11rb_backend;
 
+use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use thiserror::Error;
@@ -172,6 +173,10 @@ pub mod consts {
 pub enum X11Error {
     #[error("dwm: cannot open display")]
     CannotOpenDisplay,
+    #[error("dwm: another window manager is already running")]
+    AnotherWmRunning,
+    #[error("dwm: failed to initialize drawing context")]
+    DrwInitFailed,
     #[error("no fonts could be loaded.")]
     NoFontsLoaded,
     #[error("error, cannot allocate color '{0}'")]
@@ -345,16 +350,41 @@ pub enum XEvent {
     },
 }
 
-/// Outcome of waiting for an X11 event with an optional timeout.
+/// Return whether `ev` matches any bit set in X11 event `mask`.
+pub fn event_matches_mask(ev: &XEvent, mask: u64) -> bool {
+    use consts::*;
+    match ev {
+        XEvent::ButtonPress { .. } => (mask & BUTTON_PRESS_MASK) != 0,
+        XEvent::ButtonRelease { .. } => (mask & BUTTON_RELEASE_MASK) != 0,
+        XEvent::MotionNotify { .. } => (mask & POINTER_MOTION_MASK) != 0,
+        XEvent::Expose { .. } => (mask & EXPOSURE_MASK) != 0,
+        XEvent::ConfigureRequest { .. } | XEvent::MapRequest { .. } => {
+            (mask & SUBSTRUCTURE_REDIRECT_MASK) != 0
+        }
+        XEvent::ResizeRequest { .. } => (mask & RESIZE_REDIRECT_MASK) != 0,
+        XEvent::EnterNotify { .. } => (mask & ENTER_WINDOW_MASK) != 0,
+        XEvent::PropertyNotify { .. } => (mask & PROPERTY_CHANGE_MASK) != 0,
+        XEvent::FocusIn { .. } => (mask & FOCUS_CHANGE_MASK) != 0,
+        XEvent::ConfigureNotify { .. }
+        | XEvent::DestroyNotify { .. }
+        | XEvent::UnmapNotify { .. } => {
+            (mask & (STRUCTURE_NOTIFY_MASK | SUBSTRUCTURE_NOTIFY_MASK)) != 0
+        }
+        _ => false,
+    }
+}
+
+/// Outcome of waiting for an X11 event with an optional timeout or wake signal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NextEvent {
     Event(XEvent),
     Timeout,
+    Wake,
     Closed,
 }
 
 /// Abstract X11 + Drawing + Process backend so [`crate::wm::WindowManager`] is fully unit-testable
-/// without an X server while delegating directly to Xlib/Xft/Xinerama in production.
+/// without an X server while delegating directly to `x11rb` + `Drw` in production.
 pub trait X11Backend {
     // Display & Screen
     fn screen(&self) -> i32;
@@ -493,6 +523,8 @@ pub trait X11Backend {
             None => NextEvent::Closed,
         }
     }
+    /// Register a non-blocking wake stream polled alongside the X11 connection fd.
+    fn set_wake_stream(&mut self, _stream: Option<UnixStream>) {}
     fn mask_event(&mut self, mask: u64) -> Option<XEvent>;
     fn drain_enter_notify(&mut self);
     fn xinerama_query_screens(&mut self) -> Option<Vec<RawRect>>;

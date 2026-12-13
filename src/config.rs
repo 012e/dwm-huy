@@ -1,11 +1,17 @@
 //! User configuration (appearance, fonts, colors, tags, rules, keybinds, buttons).
 //!
-//! Matches `dwm-huy`'s `config.h` / `Dwm/Config.lean` defaults while also allowing
-//! custom [`Config`] instances to be constructed for testing.
+//! Provides default `dwm-huy` configuration while allowing custom [`Config`] instances
+//! to be constructed for testing.
+
+pub use dwm_theme::{
+    COL_BORDER, COL_CYAN, COL_GRAY1, COL_GRAY2, COL_GRAY3, COL_GRAY4, DMENU_FONT, FONTS,
+    NORM_COLORS, SEL_COLORS,
+};
 
 use crate::autostart::AutostartConfig;
-use crate::types::{Action, ButtonBind, ClickTarget, KeyBind, LayoutKind, Rule, Scratchpad};
-use crate::util::float_to_nonneg_int;
+use crate::types::{
+    Action, ButtonBind, ClickTarget, FloatGeom, KeyBind, LayoutKind, Rule, Scratchpad,
+};
 use crate::x11::KeySym;
 use crate::x11::consts::*;
 
@@ -20,19 +26,6 @@ pub const SHOW_SYSTRAY: bool = true;
 
 pub const SHOW_BAR: bool = true;
 pub const TOP_BAR: bool = true;
-
-pub const FONTS: &[&str] = &["Iosevka Nerd Font:size=13.5"];
-pub const DMENU_FONT: &str = "Iosevka Nerd Font:size=20";
-
-pub const COL_GRAY1: &str = "#222222";
-pub const COL_GRAY2: &str = "#444444";
-pub const COL_GRAY3: &str = "#bbbbbb";
-pub const COL_GRAY4: &str = "#eeeeee";
-pub const COL_CYAN: &str = "#005577";
-pub const COL_BORDER: &str = "#ff1493";
-
-pub const NORM_COLORS: (&str, &str, &str) = (COL_GRAY3, COL_GRAY1, COL_GRAY2);
-pub const SEL_COLORS: (&str, &str, &str) = (COL_GRAY4, COL_CYAN, COL_BORDER);
 
 pub const FILE_MANAGER: &str = "thunar";
 pub const KSNIP: &str = "ksnip";
@@ -55,9 +48,6 @@ pub const TAG_LAYOUTS: &[LayoutKind] = &[
     LayoutKind::Tile,
 ];
 
-pub const SCREEN_WIDTH: i32 = 1920;
-pub const SCREEN_HEIGHT: i32 = 1080;
-
 pub const MFACT: f64 = 0.55;
 pub const NMASTER: i32 = 1;
 pub const RESIZE_HINTS: bool = true;
@@ -65,26 +55,6 @@ pub const LOCK_FULLSCREEN: bool = true;
 pub const REFRESH_RATE: u64 = 120;
 
 pub const MODKEY: u32 = MOD4_MASK;
-
-/// Centered floating X offset for fraction `p` of [`SCREEN_WIDTH`].
-pub fn floatx(p: f64) -> i32 {
-    float_to_nonneg_int((SCREEN_WIDTH as f64 - SCREEN_WIDTH as f64 * p) / 2.0 + 0.5)
-}
-
-/// Centered floating Y offset for fraction `p` of [`SCREEN_HEIGHT`].
-pub fn floaty(p: f64) -> i32 {
-    float_to_nonneg_int((SCREEN_HEIGHT as f64 - SCREEN_HEIGHT as f64 * p) / 2.0 + 0.5)
-}
-
-/// Centered floating width for fraction `p` of [`SCREEN_WIDTH`].
-pub fn floatw(p: f64) -> i32 {
-    SCREEN_WIDTH - floatx(p) * 2
-}
-
-/// Centered floating height for fraction `p` of [`SCREEN_HEIGHT`].
-pub fn floath(p: f64) -> i32 {
-    SCREEN_HEIGHT - floaty(p) * 2
-}
 
 fn svec(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()
@@ -167,20 +137,30 @@ impl Config {
         }
     }
 
-    /// Bitmask for scratchpad index `i`.
+    /// Bitmask for scratchpad index `i` (returns `0` if the bit index exceeds `u32`).
     #[inline]
     pub fn sp_tag(&self, i: usize) -> u32 {
-        (1u32 << (self.tags.len() as u32)) << (i as u32)
+        let shift = self.tags.len().saturating_add(i);
+        u32::try_from(shift)
+            .ok()
+            .and_then(|s| 1u32.checked_shl(s))
+            .unwrap_or(0)
     }
 
-    /// Bitmask covering all scratchpad tags.
+    /// Bitmask covering all scratchpad tags (returns `0` if shifted past `u32`).
     #[inline]
     pub fn sp_tag_mask(&self) -> u32 {
         if self.scratchpads.is_empty() {
-            0
-        } else {
-            ((1u32 << (self.scratchpads.len() as u32)) - 1) << (self.tags.len() as u32)
+            return 0;
         }
+        let sp_bits = u32::try_from(self.scratchpads.len())
+            .ok()
+            .and_then(|n| 1u32.checked_shl(n))
+            .map_or(u32::MAX, |v| v - 1);
+        u32::try_from(self.tags.len())
+            .ok()
+            .and_then(|s| sp_bits.checked_shl(s))
+            .unwrap_or(0)
     }
 
     /// Build `dmenu --run` argv for monitor `mon_num`.
@@ -241,10 +221,12 @@ impl Default for Config {
                 tags: 0,
                 is_floating: true,
                 monitor: -1,
-                float_x: 50,
-                float_y: 50,
-                float_w: 500,
-                float_h: 500,
+                float_geom: FloatGeom::Fixed {
+                    x: 50,
+                    y: 50,
+                    w: 500,
+                    h: 500,
+                },
                 float_border_px: 5,
             },
             Rule {
@@ -254,10 +236,12 @@ impl Default for Config {
                 tags: 0,
                 is_floating: true,
                 monitor: -1,
-                float_x: 50,
-                float_y: 50,
-                float_w: 500,
-                float_h: 300,
+                float_geom: FloatGeom::Fixed {
+                    x: 50,
+                    y: 50,
+                    w: 500,
+                    h: 300,
+                },
                 float_border_px: 3,
             },
             Rule {
@@ -267,10 +251,10 @@ impl Default for Config {
                 tags: 0,
                 is_floating: true,
                 monitor: -1,
-                float_x: floatx(0.5),
-                float_y: floaty(0.5),
-                float_w: floatw(0.5),
-                float_h: floath(0.5),
+                float_geom: FloatGeom::CenteredFraction {
+                    w_frac: 0.5,
+                    h_frac: 0.5,
+                },
                 float_border_px: 3,
             },
             Rule {
@@ -280,10 +264,10 @@ impl Default for Config {
                 tags: 0,
                 is_floating: true,
                 monitor: -1,
-                float_x: floatx(0.5),
-                float_y: floaty(0.5),
-                float_w: floatw(0.5),
-                float_h: floath(0.5),
+                float_geom: FloatGeom::CenteredFraction {
+                    w_frac: 0.5,
+                    h_frac: 0.5,
+                },
                 float_border_px: 3,
             },
             Rule {
@@ -293,10 +277,10 @@ impl Default for Config {
                 tags: 0,
                 is_floating: true,
                 monitor: -1,
-                float_x: 192,
-                float_y: 108,
-                float_w: 1536,
-                float_h: 864,
+                float_geom: FloatGeom::CenteredFraction {
+                    w_frac: 0.8,
+                    h_frac: 0.8,
+                },
                 float_border_px: 3,
             },
             Rule {
@@ -306,10 +290,10 @@ impl Default for Config {
                 tags: sp0,
                 is_floating: true,
                 monitor: -1,
-                float_x: 192,
-                float_y: 108,
-                float_w: 1536,
-                float_h: 864,
+                float_geom: FloatGeom::CenteredFraction {
+                    w_frac: 0.8,
+                    h_frac: 0.8,
+                },
                 float_border_px: 3,
             },
             Rule {
@@ -319,10 +303,10 @@ impl Default for Config {
                 tags: sp1,
                 is_floating: true,
                 monitor: -1,
-                float_x: 192,
-                float_y: 108,
-                float_w: 1536,
-                float_h: 864,
+                float_geom: FloatGeom::CenteredFraction {
+                    w_frac: 0.8,
+                    h_frac: 0.8,
+                },
                 float_border_px: 3,
             },
             Rule {
@@ -332,10 +316,7 @@ impl Default for Config {
                 tags: 1 << 0,
                 is_floating: false,
                 monitor: -1,
-                float_x: 50,
-                float_y: 50,
-                float_w: 500,
-                float_h: 300,
+                float_geom: FloatGeom::None,
                 float_border_px: 3,
             },
             Rule {
@@ -345,10 +326,7 @@ impl Default for Config {
                 tags: 1 << 0,
                 is_floating: false,
                 monitor: -1,
-                float_x: 50,
-                float_y: 50,
-                float_w: 500,
-                float_h: 300,
+                float_geom: FloatGeom::None,
                 float_border_px: 3,
             },
             Rule {
@@ -358,10 +336,7 @@ impl Default for Config {
                 tags: 2,
                 is_floating: false,
                 monitor: -1,
-                float_x: 50,
-                float_y: 50,
-                float_w: 500,
-                float_h: 300,
+                float_geom: FloatGeom::None,
                 float_border_px: 3,
             },
             Rule {
@@ -371,10 +346,7 @@ impl Default for Config {
                 tags: 2,
                 is_floating: false,
                 monitor: -1,
-                float_x: 50,
-                float_y: 50,
-                float_w: 500,
-                float_h: 300,
+                float_geom: FloatGeom::None,
                 float_border_px: 3,
             },
             Rule {
@@ -384,10 +356,7 @@ impl Default for Config {
                 tags: 1 << 0,
                 is_floating: false,
                 monitor: -1,
-                float_x: 50,
-                float_y: 50,
-                float_w: 500,
-                float_h: 300,
+                float_geom: FloatGeom::None,
                 float_border_px: 3,
             },
             Rule {
@@ -397,10 +366,7 @@ impl Default for Config {
                 tags: 1 << 9,
                 is_floating: false,
                 monitor: -1,
-                float_x: 50,
-                float_y: 50,
-                float_w: 500,
-                float_h: 300,
+                float_geom: FloatGeom::None,
                 float_border_px: 3,
             },
         ];
@@ -497,7 +463,7 @@ impl Default for Config {
                 action: spawn(ocr),
             },
             KeyBind {
-                modifier: MODKEY,
+                modifier: MODKEY | CONTROL_MASK,
                 keysym: XK_PERIOD,
                 action: spawn(emoji),
             },

@@ -139,7 +139,7 @@ pub trait CommandRunner {
     fn spawn_wait_ok(&mut self, argv: &[String]) -> bool;
 }
 
-/// Production POSIX process runner closing inherited X11 FDs via `FD_CLOEXEC` and resetting `SIGCHLD`.
+/// Production POSIX process runner spawning detached or awaited child processes safely.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemCommandRunner;
 
@@ -184,13 +184,12 @@ impl Drop for AutostartHandle {
 }
 
 /// Launch the built-in Rust autostart sequence (immediate commands, chained commands,
-/// and delayed commands). The built-in status bar is driven directly by
-/// [`crate::wm::WindowManager`] on its main X11 event loop.
+/// and delayed commands). The built-in status bar is driven on a dedicated background
+/// thread managed by [`crate::wm::WindowManager`].
 pub fn launch_builtin_autostart(
     cfg: &AutostartConfig,
     home: Option<PathBuf>,
     data_dir: Option<PathBuf>,
-    _display_name: Option<String>,
 ) -> AutostartHandle {
     let stop = Arc::new(StopSignal::new());
     let mut threads = Vec::new();

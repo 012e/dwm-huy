@@ -501,6 +501,24 @@ fn e2e_per_window_popups_are_isolated() {
 		.trim()
 		.to_owned();
 	assert_ne!(win1, "@0");
+	let expected_dir_b = TmuxHarness::canonical_dir(&dir_b);
+	h.wait_until(
+		Duration::from_secs(5),
+		"new window cwd settled to dir_b",
+		|h| {
+			let cwd = h
+				.tmux_stdout(&[
+					"display-message",
+					"-t",
+					"=main:",
+					"-p",
+					"#{pane_current_path}",
+				])
+				.trim()
+				.to_owned();
+			TmuxHarness::canonical_dir(Path::new(&cwd)) == expected_dir_b
+		},
+	);
 	assert!(h.run_tpop("main", &["create"]).status.success());
 
 	let popup_0 = "popup-[@0][main]";
@@ -509,19 +527,22 @@ fn e2e_per_window_popups_are_isolated() {
 	assert!(sessions.iter().any(|s| s == popup_0));
 	assert!(sessions.iter().any(|s| s == &popup_1));
 
-	let path_1 = h
-		.tmux_stdout(&[
-			"display-message",
-			"-t",
-			&format!("={popup_1}:"),
-			"-p",
-			"#{pane_current_path}",
-		])
-		.trim()
-		.to_owned();
-	assert_eq!(
-		TmuxHarness::canonical_dir(Path::new(&path_1)),
-		TmuxHarness::canonical_dir(&dir_b)
+	h.wait_until(
+		Duration::from_secs(5),
+		"popup_1 cwd settled to dir_b",
+		|h| {
+			let path_1 = h
+				.tmux_stdout(&[
+					"display-message",
+					"-t",
+					&format!("={popup_1}:"),
+					"-p",
+					"#{pane_current_path}",
+				])
+				.trim()
+				.to_owned();
+			TmuxHarness::canonical_dir(Path::new(&path_1)) == expected_dir_b
+		},
 	);
 	h.assert_no_tmux_errors();
 }
