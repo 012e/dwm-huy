@@ -8,15 +8,16 @@ use x11rb::protocol::xproto::KeyButMask;
 use crate::render::{OverlayCanvas, PickerAction};
 
 use super::{
-    DragBoxState, XK_1, XK_2, XK_3, XK_ESCAPE, XK_H, XK_H_UPPER, XK_ISO_LEFT_TAB, XK_KP_1, XK_KP_2,
-    XK_KP_3, XK_KP_ENTER, XK_L, XK_L_UPPER, XK_LEFT, XK_O, XK_O_UPPER, XK_Q, XK_Q_UPPER, XK_RETURN,
-    XK_RIGHT, XK_S, XK_S_UPPER, XK_SPACE, XK_TAB,
+    DragBoxState, XK_1, XK_2, XK_3, XK_C, XK_C_UPPER, XK_ESCAPE, XK_H, XK_H_UPPER, XK_ISO_LEFT_TAB,
+    XK_KP_1, XK_KP_2, XK_KP_3, XK_KP_ENTER, XK_L, XK_L_UPPER, XK_LEFT, XK_O, XK_O_UPPER, XK_Q,
+    XK_Q_UPPER, XK_RETURN, XK_RIGHT, XK_S, XK_S_UPPER, XK_SPACE, XK_TAB,
 };
 
 pub(super) enum PickerOutcome {
     Cancelled,
     Action(PickerAction),
     ScreenshotRegion(Rect),
+    CopyFullScreen,
 }
 
 /// Interactive loop for the top-center picker pill + instant drag-anywhere screenshot selection.
@@ -98,6 +99,9 @@ pub(super) fn run_picker_loop(
                     }
                     if drag.dragging {
                         continue;
+                    }
+                    if e.state.contains(KeyButMask::CONTROL) && matches!(ks, XK_C | XK_C_UPPER) {
+                        return Ok(PickerOutcome::CopyFullScreen);
                     }
                     match ks {
                         XK_1 | XK_KP_1 | XK_S | XK_S_UPPER => {

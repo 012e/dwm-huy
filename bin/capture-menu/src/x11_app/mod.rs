@@ -23,7 +23,7 @@ use x11rb::connection::Connection;
 use crate::annotate::{resolve_save_dir, save_unique_screenshot, write_png_file};
 use crate::render::{OverlayCanvas, PickerAction, truncate_single_line};
 
-use self::editor::run_screenshot_flow;
+use self::editor::{copy_full_screen, run_screenshot_flow};
 use self::picker::{PickerOutcome, run_picker_loop};
 use self::qr_overlay::handle_qr_scan;
 
@@ -253,6 +253,7 @@ pub fn run_app(opts: AppOptions) -> Result<(), String> {
             overlay.close();
             Ok(())
         }
+        PickerOutcome::CopyFullScreen => copy_full_screen(overlay, &canvas, mon, &opts),
         PickerOutcome::ScreenshotRegion(region) => {
             run_screenshot_flow(overlay, &mut canvas, mon, Some(region), &opts)
         }

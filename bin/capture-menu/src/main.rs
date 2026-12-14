@@ -35,6 +35,7 @@ OPTIONS:
 
 PICKER CONTROLS:
     Drag anywhere               Select a region and enter arrow annotation editor
+    Ctrl+C                      Copy the whole screen to clipboard and exit
     1 / S                       Enter screenshot region selection
     2 / O                       Launch OCR (ocr-select)
     3 / Q                       Scan screen for QR code(s)

@@ -1,22 +1,12 @@
-//! Fast full-screen multi-QR code detector using pure-Rust `rqrr` (full-frame + overlapping
-//! tiled adaptive and fixed-threshold passes, normal + inverted).
+//! Full-screen multi-QR code detector using pure-Rust `zedbar` (a port of ZBar). Handles
+//! inverted codes, stylised (dot-module / logo) codes, and multiple codes per frame in one pass.
 
 use std::thread;
 
 use x11_overlay::geom::Rect;
 
-/// Target tile dimensions for overlapping local scans. Keeping tiles near ~640×540 both
-/// prevents `rqrr`'s global capstone matcher from pairing finder patterns across distant
-/// QR codes on crowded screens and keeps its `w / 8` adaptive threshold window local (~80px)
-/// so small QR codes surrounded by dark UI aren't washed out.
-const TILE_TARGET_W: usize = 640;
-const TILE_TARGET_H: usize = 540;
-
-/// Fixed luma threshold for normal (dark-on-light) QR codes; catches colored (e.g. magenta,
-/// blue, green) and sharply anti-aliased small QR codes whose modules sit below ~160 luma.
+/// Fixed luma threshold for the binarised pass (modules darker than this become black).
 const FIXED_LIGHT_THRESH: u8 = 160;
-/// Mirror fixed luma threshold for inverted (light-on-dark) QR codes (`255 - 160 = 95`).
-const FIXED_DARK_THRESH: u8 = 255 - FIXED_LIGHT_THRESH;
 
 /// A detected QR code on screen along with its decoded UTF-8 payload and bounding geometry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,115 +43,6 @@ fn rect_from_points(points: &[(i32, i32)], max_w: i32, max_h: i32) -> Rect {
         max_y = max_y.max(y);
     }
     Rect::new(min_x, min_y, (max_x - min_x).max(1), (max_y - min_y).max(1)).clamp(max_w, max_h)
-}
-
-#[derive(Clone, Copy)]
-struct LumaPlane<'a> {
-    data: &'a [u8],
-    width: usize,
-    height: usize,
-}
-
-#[derive(Clone, Copy)]
-struct Tile {
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
-}
-
-fn collect_rqrr_grids<G: rqrr::BitGrid>(
-    grids: Vec<rqrr::Grid<G>>,
-    tile: Tile,
-    plane: LumaPlane<'_>,
-    out: &mut Vec<QrCodeMatch>,
-) {
-    let ox = tile.x as i32;
-    let oy = tile.y as i32;
-    let max_w = plane.width as i32;
-    let max_h = plane.height as i32;
-    for grid in grids {
-        if let Ok((_meta, content)) = grid.decode() {
-            if content.is_empty() {
-                continue;
-            }
-            let pts: [(i32, i32); 4] = grid.bounds.map(|p| (p.x + ox, p.y + oy));
-            let rect = rect_from_points(&pts, max_w, max_h);
-            if !rect.is_empty() {
-                out.push(QrCodeMatch {
-                    text: content,
-                    rect,
-                });
-            }
-        }
-    }
-}
-
-fn scan_tile_rqrr_greyscale(
-    plane: LumaPlane<'_>,
-    tile: Tile,
-    invert: bool,
-    out: &mut Vec<QrCodeMatch>,
-) {
-    let mut img = rqrr::PreparedImage::prepare_from_greyscale(tile.w, tile.h, |x, y| {
-        let v = plane.data[(tile.y + y) * plane.width + (tile.x + x)];
-        if invert { 255 - v } else { v }
-    });
-    collect_rqrr_grids(img.detect_grids(), tile, plane, out);
-}
-
-fn scan_tile_rqrr_threshold(
-    plane: LumaPlane<'_>,
-    tile: Tile,
-    invert: bool,
-    out: &mut Vec<QrCodeMatch>,
-) {
-    let mut img = rqrr::PreparedImage::prepare_from_bitmap(tile.w, tile.h, |x, y| {
-        let v = plane.data[(tile.y + y) * plane.width + (tile.x + x)];
-        if invert {
-            v > FIXED_DARK_THRESH
-        } else {
-            v < FIXED_LIGHT_THRESH
-        }
-    });
-    collect_rqrr_grids(img.detect_grids(), tile, plane, out);
-}
-
-/// Generate overlapping tiles covering `width × height` with 50% stride so any QR code
-/// smaller than half a tile fits completely inside at least one tile.
-fn overlapping_tiles(width: usize, height: usize) -> Vec<Tile> {
-    if width <= TILE_TARGET_W && height <= TILE_TARGET_H {
-        return Vec::new();
-    }
-    let cols = width.div_ceil(TILE_TARGET_W).max(1);
-    let rows = height.div_ceil(TILE_TARGET_H).max(1);
-    let tw = (width / cols).max(1);
-    let th = (height / rows).max(1);
-    let step_x = (tw / 2).max(1);
-    let step_y = (th / 2).max(1);
-
-    let mut tiles = Vec::new();
-    let mut ty = 0usize;
-    loop {
-        let mut tx = 0usize;
-        loop {
-            tiles.push(Tile {
-                x: tx,
-                y: ty,
-                w: tw,
-                h: th,
-            });
-            if tx + tw >= width {
-                break;
-            }
-            tx = (tx + step_x).min(width - tw);
-        }
-        if ty + th >= height {
-            break;
-        }
-        ty = (ty + step_y).min(height - th);
-    }
-    tiles
 }
 
 /// Deduplicate overlapping QR detections (e.g. across full-frame, tiled, and inverted
@@ -215,91 +96,74 @@ pub fn dedup_and_sort_qr(mut matches: Vec<QrCodeMatch>) -> Vec<QrCodeMatch> {
     kept
 }
 
-/// Pure-Rust multi-pass `rqrr` scan on an 8-bit luma plane (full-frame + overlapping tiles,
-/// adaptive grayscale + fixed threshold, normal + inverted), executed in parallel.
-fn scan_luma_rqrr_multi(luma: &[u8], width: usize, height: usize) -> Vec<QrCodeMatch> {
+/// Run one `zedbar` QR pass over an 8-bit luma plane.
+fn scan_luma_zedbar_once(luma: &[u8], width: usize, height: usize, out: &mut Vec<QrCodeMatch>) {
+    let (Ok(w32), Ok(h32)) = (u32::try_from(width), u32::try_from(height)) else {
+        return;
+    };
+    let Ok(mut img) = zedbar::Image::from_gray(luma, w32, h32) else {
+        return;
+    };
+    let config = zedbar::DecoderConfig::new().enable(zedbar::config::QrCode);
+    let mut scanner = zedbar::Scanner::with_config(config);
+    let (max_w, max_h) = (width as i32, height as i32);
+    for sym in scanner.scan(&mut img) {
+        let Some(text) = sym.data_string() else {
+            continue;
+        };
+        let pts: Vec<(i32, i32)> = sym.points().iter().map(|p| (p.x, p.y)).collect();
+        let rect = rect_from_points(&pts, max_w, max_h);
+        if !text.is_empty() && !rect.is_empty() {
+            out.push(QrCodeMatch {
+                text: text.to_string(),
+                rect,
+            });
+        }
+    }
+}
+
+/// Scan an 8-bit luma plane with `zedbar` (QR only): a normal pass (dark-on-light) and a
+/// pass over the inverted plane (light-on-dark). `zedbar`'s built-in inverted mode drops
+/// inverted codes when normal ones are also present, so inversion is done explicitly.
+fn scan_luma_zedbar(luma: &[u8], width: usize, height: usize) -> Vec<QrCodeMatch> {
     if width == 0 || height == 0 || luma.len() < width * height {
         return Vec::new();
     }
-    let plane = LumaPlane {
-        data: luma,
-        width,
-        height,
-    };
-    let full_tile = Tile {
-        x: 0,
-        y: 0,
-        w: width,
-        h: height,
-    };
-    let tiles = overlapping_tiles(width, height);
-
+    let luma = &luma[..width * height];
+    // Plane variants: raw, inverted (light-on-dark), and a fixed-threshold binarisation that
+    // rescues coloured codes (e.g. magenta) whose modules sit mid-luma next to dark UI.
+    let inverted: Vec<u8> = luma.iter().map(|&v| 255 - v).collect();
+    let binarized: Vec<u8> = luma
+        .iter()
+        .map(|&v| if v < FIXED_LIGHT_THRESH { 0 } else { 255 })
+        .collect();
+    let planes = [luma, inverted.as_slice(), binarized.as_slice()];
     thread::scope(|s| {
-        let h_full = s.spawn(|| {
-            let mut out = Vec::new();
-            scan_tile_rqrr_greyscale(plane, full_tile, false, &mut out);
-            scan_tile_rqrr_greyscale(plane, full_tile, true, &mut out);
-            out
-        });
-
-        let h_tiles_norm = s.spawn(|| {
-            let mut out = Vec::new();
-            for &tile in &tiles {
-                scan_tile_rqrr_greyscale(plane, tile, false, &mut out);
-            }
-            out
-        });
-
-        let h_tiles_inv = s.spawn(|| {
-            let mut out = Vec::new();
-            for &tile in &tiles {
-                scan_tile_rqrr_greyscale(plane, tile, true, &mut out);
-            }
-            out
-        });
-
-        let h_thresh_norm = s.spawn(|| {
-            let mut out = Vec::new();
-            if tiles.is_empty() {
-                scan_tile_rqrr_threshold(plane, full_tile, false, &mut out);
-            } else {
-                for &tile in &tiles {
-                    scan_tile_rqrr_threshold(plane, tile, false, &mut out);
-                }
-            }
-            out
-        });
-
-        let h_thresh_inv = s.spawn(|| {
-            let mut out = Vec::new();
-            if tiles.is_empty() {
-                scan_tile_rqrr_threshold(plane, full_tile, true, &mut out);
-            } else {
-                for &tile in &tiles {
-                    scan_tile_rqrr_threshold(plane, tile, true, &mut out);
-                }
-            }
-            out
-        });
-
-        let mut combined = h_full.join().unwrap_or_default();
-        combined.extend(h_tiles_norm.join().unwrap_or_default());
-        combined.extend(h_tiles_inv.join().unwrap_or_default());
-        combined.extend(h_thresh_norm.join().unwrap_or_default());
-        combined.extend(h_thresh_inv.join().unwrap_or_default());
-        combined
+        let handles: Vec<_> = planes
+            .iter()
+            .map(|&plane| {
+                s.spawn(move || {
+                    let mut out = Vec::new();
+                    scan_luma_zedbar_once(plane, width, height, &mut out);
+                    out
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
     })
 }
 
-/// Detect all QR codes in a canonical BGRA framebuffer by running multi-pass `rqrr`
-/// (full-frame + overlapping tiled adaptive and fixed-threshold passes, normal + inverted)
-/// then merging and deduplicating all hits.
+/// Detect all QR codes in a canonical BGRA framebuffer by scanning with `zedbar`
+/// then deduplicating and sorting the hits.
 pub fn scan_bgra_qr(bgra: &[u8], width: usize, height: usize) -> Vec<QrCodeMatch> {
     if width == 0 || height == 0 || bgra.len() < width * height * 4 {
         return Vec::new();
     }
     let luma = bgra_to_luma(bgra, width, height);
-    dedup_and_sort_qr(scan_luma_rqrr_multi(&luma, width, height))
+    dedup_and_sort_qr(scan_luma_zedbar(&luma, width, height))
 }
 
 #[cfg(test)]
@@ -428,7 +292,7 @@ mod tests {
             px[3] = 255;
         }
 
-        // Large left card QR (previously missed when full-frame rqrr paired capstones across QRs)
+        // Large left card QR (previously missed when full-frame scans paired capstones across QRs)
         draw_qr_onto_bgra(
             &mut bgra,
             w,
@@ -493,11 +357,11 @@ mod tests {
             false,
         );
 
-        // Verify pure-Rust multi-pass rqrr finds every single QR code.
+        // Verify pure-Rust zedbar finds every single QR code.
         let luma = bgra_to_luma(&bgra, w, h);
-        let rqrr_only = dedup_and_sort_qr(scan_luma_rqrr_multi(&luma, w, h));
-        let mut rqrr_texts: Vec<&str> = rqrr_only.iter().map(|m| m.text.as_str()).collect();
-        rqrr_texts.sort_unstable();
+        let zb_only = dedup_and_sort_qr(scan_luma_zedbar(&luma, w, h));
+        let mut zb_texts: Vec<&str> = zb_only.iter().map(|m| m.text.as_str()).collect();
+        zb_texts.sort_unstable();
         let mut expected = vec![
             "https://bottom.example/phone",
             "https://center.example/large",
@@ -507,9 +371,9 @@ mod tests {
             "https://right.example/dark",
         ];
         expected.sort_unstable();
-        assert_eq!(rqrr_texts, expected);
+        assert_eq!(zb_texts, expected);
 
-        // Verify full scan_bgra_qr (rqrr) also returns all 6 cleanly deduplicated.
+        // Verify full scan_bgra_qr also returns all 6 cleanly deduplicated.
         let full = scan_bgra_qr(&bgra, w, h);
         let mut full_texts: Vec<&str> = full.iter().map(|m| m.text.as_str()).collect();
         full_texts.sort_unstable();

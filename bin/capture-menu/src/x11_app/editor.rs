@@ -191,7 +191,10 @@ pub(super) fn run_screenshot_flow(
         let sel = match pending_region.take() {
             Some(r) => r,
             None => match run_region_select_loop(&mut overlay, canvas, mon)? {
-                Some(r) => r,
+                Some(RegionSelect::Region(r)) => r,
+                Some(RegionSelect::CopyFull) => {
+                    return copy_full_screen(overlay, canvas, mon, opts);
+                }
                 None => {
                     overlay.close();
                     return Ok(());
@@ -231,12 +234,31 @@ pub(super) fn run_screenshot_flow(
     }
 }
 
+enum RegionSelect {
+    Region(Rect),
+    CopyFull,
+}
+
+/// Copy the whole monitor to the clipboard without annotation and exit.
+pub(super) fn copy_full_screen(
+    overlay: OverlayWindow<'_>,
+    canvas: &OverlayCanvas,
+    mon: Rect,
+    opts: &AppOptions,
+) -> Result<(), String> {
+    let region = mon.clamp(canvas.width as i32, canvas.height as i32);
+    let (rw, rh, rgba) =
+        render_annotated_region_rgba(&canvas.base_bgra, canvas.width, canvas.height, region, &[])?;
+    overlay.close();
+    finish_screenshot_copy(rw, rh, rgba, region, 0, opts)
+}
+
 /// Standalone drag-to-select-region loop (entered from `Screenshot` pill, `--screenshot`, or `Reselect`).
 fn run_region_select_loop(
     overlay: &mut OverlayWindow<'_>,
     canvas: &mut OverlayCanvas,
     mon: Rect,
-) -> Result<Option<Rect>, String> {
+) -> Result<Option<RegionSelect>, String> {
     let full = Rect::new(0, 0, canvas.width as i32, canvas.height as i32);
     overlay.set_cursor(overlay.crosshair_cursor);
     canvas.render_region_select_hint(mon);
@@ -278,7 +300,7 @@ fn run_region_select_loop(
                             canvas.width as i32,
                             canvas.height as i32,
                         ) {
-                            return Ok(Some(final_rect));
+                            return Ok(Some(RegionSelect::Region(final_rect)));
                         }
                         // Tiny click without drag resets cleanly so user can try again.
                         drag.reset();
@@ -288,12 +310,20 @@ fn run_region_select_loop(
                 }
                 Event::KeyPress(e) => {
                     let ks = overlay.keymap.keysym(e.detail);
+                    if e.state.contains(KeyButMask::CONTROL)
+                        && matches!(ks, XK_C | XK_C_UPPER)
+                        && !drag.dragging
+                    {
+                        return Ok(Some(RegionSelect::CopyFull));
+                    }
                     match ks {
                         XK_ESCAPE => return Ok(None),
                         XK_RETURN | XK_KP_ENTER | XK_SPACE | XK_F | XK_F_UPPER
                             if !drag.dragging =>
                         {
-                            return Ok(Some(mon.clamp(canvas.width as i32, canvas.height as i32)));
+                            return Ok(Some(RegionSelect::Region(
+                                mon.clamp(canvas.width as i32, canvas.height as i32),
+                            )));
                         }
                         _ => {}
                     }
