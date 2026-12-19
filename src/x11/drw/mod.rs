@@ -1,19 +1,20 @@
 //! Pure-Rust X11 (`x11rb`) + `fontdb` + `swash` drawing engine.
 
 mod canvas;
-mod font_discovery;
 mod visual;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use dwm_font::{
+    CacheLimits, FallbackBuckets, FontFace, FontSpec, fc_match_query, fc_pattern_for_spec,
+    find_font_direct, is_generic_family,
+};
 use fontdb::{Database, Family, ID as FontId, Query, Source as FontSource};
-use swash::proxy::{CharmapProxy, MetricsProxy};
-use swash::scale::image::Image as GlyphImage;
-use swash::scale::{Render, ScaleContext, Source as SwashSource, StrikeWith};
-use swash::{CacheKey, FontRef};
+use swash::FontRef;
+use swash::scale::ScaleContext;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     CapStyle, ChangeGCAux, ConnectionExt, CoordMode, CreateGCAux, JoinStyle, LineStyle, Point,
@@ -22,21 +23,21 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 
 use self::canvas::TextCanvas;
-use self::font_discovery::{
-    FallbackBuckets, ParsedFontSpec, fc_match_query, fc_pattern_for_spec, find_font_direct,
-    is_generic_family, parse_font_spec,
-};
 use self::visual::{VisualFormat, parse_hex_color};
 use crate::pure::scale_polygon;
 use crate::util::utf8_decode;
 use crate::x11::{Pixel, Window, X11Error};
 
-/// Maximum cached codepoint-to-glyph entries per font face.
-const MAX_CHARMAP_CACHE: usize = 4096;
-/// Maximum cached rasterized glyph bitmaps per font face.
-const MAX_GLYPH_CACHE: usize = 1024;
+/// Bounded per-face charmap and rasterized glyph cache limits for long-running WM sessions.
+const DWM_CACHE_LIMITS: CacheLimits = CacheLimits {
+    max_charmap: Some(4096),
+    max_glyph: Some(1024),
+};
 /// Maximum total loaded font faces (primary + fallback) to bound memory in long sessions.
 const MAX_FALLBACK_FONTS: usize = 32;
+
+/// Loaded TrueType/OpenType font face backed by owned bytes with bounded caches.
+pub type Fnt = FontFace<Vec<u8>>;
 
 /// Resolved RGB color and X11 pixel value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,75 +57,6 @@ pub struct ColorScheme {
     pub fg_pixel: Pixel,
     pub bg_pixel: Pixel,
     pub border_pixel: Pixel,
-}
-
-/// Loaded TrueType/OpenType font face backed by owned bytes with bounded per-codepoint
-/// metric and rasterized glyph caches.
-pub struct Fnt {
-    data: Arc<Vec<u8>>,
-    offset: u32,
-    key: CacheKey,
-    charmap_proxy: CharmapProxy,
-    metrics_proxy: MetricsProxy,
-    px_size: f32,
-    pub h: i32,
-    pub ascent: i32,
-    /// Cache: Unicode codepoint -> `(glyph_id, advance_width)`. `glyph_id == 0` means missing.
-    charmap_cache: HashMap<u32, (u16, f32)>,
-    /// Cache: `glyph_id` -> rasterized glyph bitmap/alpha mask.
-    glyph_cache: HashMap<u16, Option<GlyphImage>>,
-}
-
-impl Fnt {
-    #[inline]
-    fn font_ref(&self) -> FontRef<'_> {
-        FontRef {
-            data: &self.data,
-            offset: self.offset,
-            key: self.key,
-        }
-    }
-
-    pub(super) fn lookup_cp(&mut self, cp: u32) -> (u16, f32) {
-        if let Some(&entry) = self.charmap_cache.get(&cp) {
-            return entry;
-        }
-        let fr = self.font_ref();
-        let gid = self.charmap_proxy.materialize(&fr).map(cp);
-        let adv = self
-            .metrics_proxy
-            .materialize_glyph_metrics(&fr, &[])
-            .scale(self.px_size)
-            .advance_width(gid);
-        let entry = (gid, adv);
-        if self.charmap_cache.len() >= MAX_CHARMAP_CACHE {
-            self.charmap_cache.clear();
-        }
-        self.charmap_cache.insert(cp, entry);
-        entry
-    }
-
-    pub(super) fn render_glyph(
-        &mut self,
-        scale_ctx: &mut ScaleContext,
-        gid: u16,
-    ) -> Option<&GlyphImage> {
-        if !self.glyph_cache.contains_key(&gid) {
-            let fr = self.font_ref();
-            let mut scaler = scale_ctx.builder(fr).size(self.px_size).hint(true).build();
-            let renderer = Render::new(&[
-                SwashSource::ColorOutline(0),
-                SwashSource::ColorBitmap(StrikeWith::BestFit),
-                SwashSource::Outline,
-            ]);
-            let rendered = renderer.render(&mut scaler, gid);
-            if self.glyph_cache.len() >= MAX_GLYPH_CACHE {
-                self.glyph_cache.clear();
-            }
-            self.glyph_cache.insert(gid, rendered);
-        }
-        self.glyph_cache.get(&gid).and_then(Option::as_ref)
-    }
 }
 
 /// Off-screen pixmap & pure-Rust text/shape drawing context.
@@ -229,7 +161,7 @@ impl Drw {
     }
 
     pub fn primary_font_height(&self) -> i32 {
-        self.fonts.first().map_or(1, |f| f.h)
+        self.fonts.first().map_or(1, |f| f.height)
     }
 
     pub fn has_fonts(&self) -> bool {
@@ -268,29 +200,7 @@ impl Drw {
     }
 
     fn fnt_from_bytes(data: Arc<Vec<u8>>, index: u32, px_size: f32) -> Option<Fnt> {
-        let font_ref = FontRef::from_index(&data, index as usize)?;
-        let offset = font_ref.offset;
-        let key = font_ref.key;
-        let charmap_proxy = CharmapProxy::from_font(&font_ref);
-        let metrics_proxy = MetricsProxy::from_font(&font_ref);
-        let metrics = metrics_proxy
-            .materialize_metrics(&font_ref, &[])
-            .scale(px_size);
-        let ascent = metrics.ascent.ceil().max(1.0) as i32;
-        let descent = metrics.descent.ceil().max(0.0) as i32;
-        let h = (ascent + descent).max(1);
-        Some(Fnt {
-            data,
-            offset,
-            key,
-            charmap_proxy,
-            metrics_proxy,
-            px_size,
-            h,
-            ascent,
-            charmap_cache: HashMap::new(),
-            glyph_cache: HashMap::new(),
-        })
+        FontFace::from_bytes_with_limits(data, index, px_size, DWM_CACHE_LIMITS)
     }
 
     fn build_fnt(&self, id: FontId, px_size: f32) -> Option<(Fnt, Option<(PathBuf, u32)>)> {
@@ -299,9 +209,9 @@ impl Drw {
         Some((fnt, path.map(|p| (p, index))))
     }
 
-    fn query_font_spec(&self, parsed: &ParsedFontSpec<'_>) -> Option<FontId> {
+    fn query_font_spec(&self, parsed: &FontSpec) -> Option<FontId> {
         let db = self.fontdb.as_ref()?;
-        let fam = parsed.family;
+        let fam = parsed.family.as_str();
         if fam.is_empty() {
             return None;
         }
@@ -315,8 +225,8 @@ impl Drw {
         };
         let query = Query {
             families: &[family_enum],
-            weight: parsed.weight,
-            style: parsed.style,
+            weight: parsed.weight.to_fontdb(),
+            style: parsed.style.to_fontdb(),
             ..Query::default()
         };
         if let Some(id) = db.query(&query) {
@@ -333,11 +243,11 @@ impl Drw {
             .map(|face| face.id)
     }
 
-    fn load_font_spec(&mut self, parsed: &ParsedFontSpec<'_>) -> Option<Fnt> {
+    fn load_font_spec(&mut self, parsed: &FontSpec) -> Option<Fnt> {
         if parsed.family.is_empty() {
             return None;
         }
-        let generic = is_generic_family(parsed.family);
+        let generic = is_generic_family(&parsed.family);
 
         // Tier 1: Pure-Rust direct filename lookup + swash verification (zero subprocesses,
         // avoids scanning all system fonts).
@@ -356,7 +266,7 @@ impl Drw {
             let exact_match = generic
                 || fams
                     .split(',')
-                    .any(|f| f.trim().eq_ignore_ascii_case(parsed.family));
+                    .any(|f| f.trim().eq_ignore_ascii_case(&parsed.family));
             if exact_match
                 && let Ok(raw) = fs::read(&path)
                 && let Some(fnt) = Self::fnt_from_bytes(Arc::new(raw), index, parsed.px_size)
@@ -387,7 +297,7 @@ impl Drw {
         let mut first_px_size: Option<f32> = None;
 
         for name in font_names {
-            let parsed = parse_font_spec(name);
+            let parsed = FontSpec::parse(name);
             if first_px_size.is_none() {
                 first_px_size = Some(parsed.px_size);
             }
@@ -877,7 +787,7 @@ impl Drw {
 
             if utf8_str_len > 0 {
                 if render && let (Some(s), Some(uf)) = (scm, self.fonts.get_mut(used_font_idx)) {
-                    let ty = y + (h as i32 - uf.h) / 2 + uf.ascent;
+                    let ty = y + (h as i32 - uf.height) / 2 + uf.ascent;
                     let fg = if invert { s.bg } else { s.fg };
                     let target_canvas = owned_canvas.as_mut().or(canvas.as_deref_mut());
                     if let Some(c) = target_canvas {

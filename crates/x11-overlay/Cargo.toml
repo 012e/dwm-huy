@@ -8,6 +8,7 @@ repository = "https://github.com/012e/dwm-huy"
 
 [dependencies]
 arboard = { version = "3", default-features = false, features = ["image-data"] }
+dwm-font = { workspace = true, default-features = false }
 dwm-theme = { workspace = true }
 rustix = { workspace = true, features = ["process"] }
 swash = { workspace = true }

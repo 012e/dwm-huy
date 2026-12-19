@@ -1,0 +1,21 @@
+[package]
+name = "dwm-font"
+version = "0.1.0"
+edition = "2024"
+description = "Shared pure-Rust font spec parsing, discovery, and swash glyph rasterization"
+license = "GPL-3.0-only"
+repository = "https://github.com/012e/dwm-huy"
+
+[features]
+default = ["fontdb"]
+fontdb = ["dep:fontdb"]
+
+[dependencies]
+fontdb = { workspace = true, features = ["std", "fs"], optional = true }
+swash = { workspace = true }
+
+[lints]
+workspace = true
+
+[package.metadata.dist]
+dist = false

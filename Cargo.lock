@@ -845,6 +845,7 @@ version = "5.5.3"
 dependencies = [
  "attohttpc",
  "clap",
+ "dwm-font",
  "fontdb",
  "libc",
  "nucleo-matcher",
@@ -861,6 +862,7 @@ name = "dwm"
 version = "6.8.0"
 dependencies = [
  "chrono",
+ "dwm-font",
  "dwm-theme",
  "fastrand",
  "fontdb",
@@ -870,6 +872,14 @@ dependencies = [
  "tempfile",
  "thiserror",
  "x11rb 0.14.0",
+]
+
+[[package]]
+name = "dwm-font"
+version = "0.1.0"
+dependencies = [
+ "fontdb",
+ "swash",
 ]
 
 [[package]]
@@ -3952,6 +3962,7 @@ name = "x11-overlay"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "dwm-font",
  "dwm-theme",
  "rustix",
  "swash",

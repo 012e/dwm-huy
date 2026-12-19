@@ -1,15 +1,12 @@
 //! TrueType/OpenType font rasterizer (`swash` + `fc-match`) with shared `Arc<Vec<u8>>`
 //! font bytes and a 5x7 bitmap fallback renderer.
 
-use std::collections::HashMap;
 use std::fs;
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use swash::proxy::{CharmapProxy, MetricsProxy};
+use dwm_font::{FontFace, FontSpec, fc_match_query};
+use swash::scale::ScaleContext;
 use swash::scale::image::{Content, Image as GlyphImage};
-use swash::scale::{Render, ScaleContext, Source as SwashSource, StrikeWith};
-use swash::{CacheKey, FontDataRef, FontRef};
 
 use crate::geom::Rect;
 
@@ -28,64 +25,15 @@ pub struct TextStyle {
 /// Shares the underlying font file bytes via `Arc<Vec<u8>>` so scaled variants created with
 /// [`OverlayFont::with_scale`] do not invoke `fc-match` or read disk a second time.
 pub struct OverlayFont {
-    data: Arc<Vec<u8>>,
-    face_index: u32,
-    offset: u32,
-    key: CacheKey,
-    charmap_proxy: CharmapProxy,
-    metrics_proxy: MetricsProxy,
+    face: FontFace<Vec<u8>>,
     scale_ctx: ScaleContext,
-    px_size: f32,
     pub height: i32,
     pub ascent: i32,
-    charmap_cache: HashMap<u32, (u16, f32)>,
-    glyph_cache: HashMap<u16, Option<GlyphImage>>,
 }
 
 /// Parse `:size=N` (points at 96 DPI) or `:pixelsize=N` from a Fontconfig-style font spec.
 pub fn parse_px_size(spec: &str) -> f32 {
-    let mut px_size = 13.5 * 96.0 / 72.0;
-    for attr in spec.split(':').skip(1) {
-        if let Some((k, v)) = attr.trim().split_once('=') {
-            let k = k.trim();
-            let v = v.trim();
-            if k.eq_ignore_ascii_case("size") {
-                if let Ok(pt) = v.parse::<f32>()
-                    && pt.is_finite()
-                    && pt > 0.0
-                {
-                    px_size = pt * 96.0 / 72.0;
-                }
-            } else if k.eq_ignore_ascii_case("pixelsize")
-                && let Ok(px) = v.parse::<f32>()
-                && px.is_finite()
-                && px > 0.0
-            {
-                px_size = px;
-            }
-        }
-    }
-    px_size
-}
-
-fn fc_match_font(spec: &str) -> Option<(String, u32)> {
-    let out = Command::new("fc-match")
-        .args(["-f", "%{file}\t%{index}\n", spec])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let line = String::from_utf8_lossy(&out.stdout);
-    let (file, idx_str) = line.trim().split_once('\t')?;
-    let file = file.trim();
-    if file.is_empty() {
-        return None;
-    }
-    let idx = idx_str.trim().parse::<u32>().unwrap_or(0);
-    Some((file.to_string(), idx))
+    FontSpec::parse_with_default_pt(spec, 13.5).px_size
 }
 
 impl OverlayFont {
@@ -99,7 +47,7 @@ impl OverlayFont {
     pub fn load_scaled(spec: &str, scale: f32) -> Option<Self> {
         let px_size = (parse_px_size(spec) * scale).max(9.0);
         for cand in [spec, "monospace:size=13.5"] {
-            if let Some((path, index)) = fc_match_font(cand)
+            if let Some((_, path, index)) = fc_match_query(cand)
                 && let Ok(bytes) = fs::read(&path)
                 && let Some(font) = Self::from_shared_bytes(Arc::new(bytes), index, px_size)
             {
@@ -112,66 +60,33 @@ impl OverlayFont {
     /// Create a scaled variant of this font sharing the same `Arc<Vec<u8>>` font bytes without
     /// invoking `fc-match` or re-reading the font file from disk.
     pub fn with_scale(&self, scale: f32) -> Option<Self> {
-        let px_size = (self.px_size * scale).max(9.0);
-        Self::from_shared_bytes(Arc::clone(&self.data), self.face_index, px_size)
+        let px_size = (self.face.px_size() * scale).max(9.0);
+        let face = self.face.with_px_size(px_size)?;
+        let height = face.height;
+        let ascent = face.ascent;
+        Some(Self {
+            face,
+            scale_ctx: ScaleContext::new(),
+            height,
+            ascent,
+        })
     }
 
     /// Construct an `OverlayFont` from shared TrueType/OpenType bytes.
     pub fn from_shared_bytes(data: Arc<Vec<u8>>, face_index: u32, px_size: f32) -> Option<Self> {
-        let (offset, key, charmap_proxy, metrics_proxy, ascent, height) = {
-            let data_ref = FontDataRef::new(&data)?;
-            let font_ref = data_ref.get(face_index as usize)?;
-            let offset = font_ref.offset;
-            let key = font_ref.key;
-            let charmap_proxy = CharmapProxy::from_font(&font_ref);
-            let metrics_proxy = MetricsProxy::from_font(&font_ref);
-            let metrics = metrics_proxy
-                .materialize_metrics(&font_ref, &[])
-                .scale(px_size);
-            let ascent = metrics.ascent.ceil().max(1.0) as i32;
-            let descent = metrics.descent.ceil().max(0.0) as i32;
-            let height = (ascent + descent).max(1);
-            (offset, key, charmap_proxy, metrics_proxy, ascent, height)
-        };
+        let face = FontFace::from_bytes(data, face_index, px_size)?;
+        let height = face.height;
+        let ascent = face.ascent;
         Some(Self {
-            data,
-            face_index,
-            offset,
-            key,
-            charmap_proxy,
-            metrics_proxy,
+            face,
             scale_ctx: ScaleContext::new(),
-            px_size,
             height,
             ascent,
-            charmap_cache: HashMap::new(),
-            glyph_cache: HashMap::new(),
         })
     }
 
-    #[inline]
-    fn font_ref(&self) -> FontRef<'_> {
-        FontRef {
-            data: &self.data,
-            offset: self.offset,
-            key: self.key,
-        }
-    }
-
     fn glyph_metrics(&mut self, ch: char) -> (u16, f32) {
-        let cp = ch as u32;
-        if let Some(&cached) = self.charmap_cache.get(&cp) {
-            return cached;
-        }
-        let fr = self.font_ref();
-        let gid = self.charmap_proxy.materialize(&fr).map(cp);
-        let adv = self
-            .metrics_proxy
-            .materialize_glyph_metrics(&fr, &[])
-            .scale(self.px_size)
-            .advance_width(gid);
-        self.charmap_cache.insert(cp, (gid, adv));
-        (gid, adv)
+        self.face.lookup_cp(ch as u32)
     }
 
     /// Measure the pixel advance width of `text`.
@@ -185,29 +100,7 @@ impl OverlayFont {
     }
 
     fn rasterize_glyph(&mut self, gid: u16) -> Option<&GlyphImage> {
-        if !self.glyph_cache.contains_key(&gid) {
-            let img = {
-                let fr = FontRef {
-                    data: &self.data,
-                    offset: self.offset,
-                    key: self.key,
-                };
-                let mut scaler = self
-                    .scale_ctx
-                    .builder(fr)
-                    .size(self.px_size)
-                    .hint(true)
-                    .build();
-                Render::new(&[
-                    SwashSource::ColorOutline(0),
-                    SwashSource::ColorBitmap(StrikeWith::BestFit),
-                    SwashSource::Outline,
-                ])
-                .render(&mut scaler, gid)
-            };
-            self.glyph_cache.insert(gid, img);
-        }
-        self.glyph_cache.get(&gid).and_then(Option::as_ref)
+        self.face.render_glyph(&mut self.scale_ctx, gid)
     }
 }
 
@@ -472,7 +365,7 @@ mod tests {
     fn with_scale_shares_font_bytes() {
         if let Some(font) = OverlayFont::load("monospace:size=14") {
             let sub = font.with_scale(0.75).expect("scaled variant");
-            assert!(Arc::ptr_eq(&font.data, &sub.data));
+            assert!(Arc::ptr_eq(font.face.data(), sub.face.data()));
             assert!(sub.height <= font.height);
         }
     }

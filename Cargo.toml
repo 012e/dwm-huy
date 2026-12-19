@@ -9,6 +9,7 @@ default-run = "dwm"
 
 [dependencies]
 chrono = { workspace = true }
+dwm-font = { workspace = true }
 dwm-theme = { workspace = true }
 fastrand = "2"
 fontdb = { workspace = true, features = ["std", "fs", "fontconfig"] }
@@ -36,6 +37,7 @@ harness = false
 [workspace]
 members = [
     ".",
+    "crates/dwm-font",
     "crates/dwm-theme",
     "crates/x11-overlay",
     "bin/dmenu",
@@ -46,6 +48,7 @@ members = [
 ]
 default-members = [
     ".",
+    "crates/dwm-font",
     "crates/dwm-theme",
     "crates/x11-overlay",
     "bin/dmenu",
@@ -58,6 +61,7 @@ default-members = [
 [workspace.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4.5", features = ["derive"] }
+dwm-font = { path = "crates/dwm-font" }
 dwm-theme = { path = "crates/dwm-theme" }
 fontdb = { version = "0.24", default-features = false }
 rustix = { version = "1", default-features = false }
