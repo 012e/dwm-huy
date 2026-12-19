@@ -156,6 +156,7 @@ pub mod consts {
     pub const XEMBED_WINDOW_DEACTIVATE: u64 = 2;
     pub const XEMBED_FOCUS_IN: u64 = 4;
     pub const XEMBED_MODALITY_ON: u64 = 10;
+    pub const XEMBED_MODALITY_OFF: u64 = 11;
     pub const XEMBED_MAPPED: u64 = 1;
     pub const XEMBED_EMBEDDED_VERSION: u64 = 0;
 

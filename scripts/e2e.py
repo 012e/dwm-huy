@@ -125,7 +125,10 @@ def run_cli_checks(dwm_bin: Path, display_name: str) -> None:
     )
 
     r_bad = subprocess.run([str(dwm_bin), "--bogus"], capture_output=True, text=True)
-    assert r_bad.returncode == 1 and "usage: dwm [-v | --status]" in r_bad.stderr, f"Unexpected usage output: {r_bad}"
+    assert (
+        r_bad.returncode == 1
+        and "usage: dwm [-v | --status | --reload <state-file>]" in r_bad.stderr
+    ), f"Unexpected usage output: {r_bad}"
 
     bad_env = os.environ.copy()
     bad_env["DISPLAY"] = ":254"
@@ -1044,9 +1047,187 @@ def test_unmap_and_churn(ctx: X11TestContext, w1: int, w2: int, w_gimp: int) -> 
     print("13. UnmapNotify (real & synthetic), 20-window churn stress test, and clean teardown verified")
 
 
+def test_stateful_reload(
+    ctx: X11TestContext,
+    dwm_proc: subprocess.Popen,
+    autostart_log: Path,
+) -> None:
+    # 14. Full stateful in-place reload (Super+Shift+R): same PID, no autostart re-run,
+    #     preserves tags, tile/float geometries, bar visibility, focus, and systray icons.
+    orig_pid = dwm_proc.pid
+    old_wmcheck = ctx.get_prop_ulongs(ctx.root, ctx.net_supporting_wm_check)
+    old_tray = ctx.libX11.XGetSelectionOwner(ctx.dpy, ctx.net_system_tray)
+    autostart_lines_before = len(autostart_log.read_text(encoding="utf-8").splitlines())
+    assert old_wmcheck and old_tray != 0
+
+    ctx.press_combo(0x0031)  # Super+1
+    ctx.press_combo(0x0074)  # Super+t -> tile
+    ctx.libX11.XSync(ctx.dpy, 0)
+
+    w_a = ctx.libX11.XCreateSimpleWindow(ctx.dpy, ctx.root, 0, 0, 200, 150, 0, 0, 0)
+    ctx.libX11.XStoreName(ctx.dpy, w_a, b"reload-a")
+    ctx.libX11.XMapWindow(ctx.dpy, w_a)
+    ctx.libX11.XSync(ctx.dpy, 0)
+    ctx.wait_until(lambda: ctx.get_prop_ulongs(ctx.root, ctx.net_active_window) == [w_a], "w_a active")
+
+    w_b = ctx.libX11.XCreateSimpleWindow(ctx.dpy, ctx.root, 0, 0, 200, 150, 0, 0, 0)
+    ctx.libX11.XStoreName(ctx.dpy, w_b, b"reload-b")
+    ctx.libX11.XMapWindow(ctx.dpy, w_b)
+    ctx.libX11.XSync(ctx.dpy, 0)
+    ctx.wait_until(lambda: ctx.get_prop_ulongs(ctx.root, ctx.net_active_window) == [w_b], "w_b active")
+
+    # Floating client with custom geometry on tag 1
+    w_f = ctx.libX11.XCreateSimpleWindow(ctx.dpy, ctx.root, 0, 0, 200, 150, 0, 0, 0)
+    ctx.libX11.XStoreName(ctx.dpy, w_f, b"reload-float")
+    ctx.libX11.XMapWindow(ctx.dpy, w_f)
+    ctx.libX11.XSync(ctx.dpy, 0)
+    ctx.wait_until(lambda: ctx.get_prop_ulongs(ctx.root, ctx.net_active_window) == [w_f], "w_f active")
+    ctx.press_combo(0x0020, shift=True)  # Super+Shift+Space -> float
+    ctx.wait_until(lambda: ctx.get_win_attrs(w_f).border_width == 1, "w_f floated")
+    ctx.libX11.XMoveResizeWindow(ctx.dpy, w_f, 140, 120, 360, 260)
+    ctx.libX11.XSync(ctx.dpy, 0)
+    ctx.wait_until(
+        lambda: (
+            (a := ctx.get_win_attrs(w_f)).x == 140
+            and a.y == 120
+            and a.width == 360
+            and a.height == 260
+        ),
+        "w_f custom floating geometry",
+    )
+
+    # Hidden client moved to tag 2
+    w_t2 = ctx.libX11.XCreateSimpleWindow(ctx.dpy, ctx.root, 0, 0, 200, 150, 0, 0, 0)
+    ctx.libX11.XStoreName(ctx.dpy, w_t2, b"reload-tag2")
+    ctx.libX11.XMapWindow(ctx.dpy, w_t2)
+    ctx.libX11.XSync(ctx.dpy, 0)
+    ctx.wait_until(lambda: ctx.get_prop_ulongs(ctx.root, ctx.net_active_window) == [w_t2], "w_t2 active")
+    ctx.press_combo(0x0032, shift=True)  # Super+Shift+2 -> move to tag 2
+    ctx.wait_until(lambda: ctx.get_win_attrs(w_t2).x < 0, "w_t2 hidden on tag 2")
+
+    # Hide bar (Super+f) and focus w_a (stack client on right side)
+    ctx.press_combo(0x0066)  # Super+f -> hide bar
+    ctx.wait_until(lambda: ctx.get_win_attrs(w_b).y == 0, "bar hidden before reload")
+    a_pre = ctx.get_win_attrs(w_a)
+    ctx.libXtst.XTestFakeMotionEvent(ctx.dpy, -1, a_pre.x + 20, a_pre.y + 20, 0)
+    ctx.libXtst.XTestFakeButtonEvent(ctx.dpy, 1, 1, 0)
+    ctx.libXtst.XTestFakeButtonEvent(ctx.dpy, 1, 0, 0)
+    ctx.libX11.XSync(ctx.dpy, 0)
+    ctx.wait_until(lambda: ctx.get_prop_ulongs(ctx.root, ctx.net_active_window) == [w_a], "w_a focused before reload")
+
+    a_before = ctx.get_win_attrs(w_a)
+    b_before = ctx.get_win_attrs(w_b)
+    f_before = ctx.get_win_attrs(w_f)
+
+    # Dock a mapped XEmbed systray icon to ensure it survives reload & is re-docked
+    tray_icon = ctx.libX11.XCreateSimpleWindow(ctx.dpy, ctx.root, 0, 0, 16, 16, 0, 0, 0)
+    xembed_vals = (ctypes.c_ulong * 2)(0, 1)  # version 0, XEMBED_MAPPED
+    ctx.libX11.XChangeProperty(ctx.dpy, tray_icon, ctx.xembed_info, ctx.xembed_info, 32, 0, xembed_vals, 2)
+    ev_tray = XClientMessageEvent()
+    ev_tray.type = 33
+    ev_tray.window = old_tray
+    ev_tray.message_type = ctx.net_system_tray_opcode
+    ev_tray.format = 32
+    ev_tray.data.l[0] = 0
+    ev_tray.data.l[1] = 0  # SYSTEM_TRAY_REQUEST_DOCK
+    ev_tray.data.l[2] = tray_icon
+    ctx.libX11.XSendEvent(ctx.dpy, old_tray, 0, 0, ctypes.byref(ev_tray))
+    ctx.libX11.XSync(ctx.dpy, 0)
+    ctx.wait_until(lambda: ctx.get_win_attrs(tray_icon).map_state == 2, "tray icon mapped before reload")
+
+    ctx.libX11.XStoreName(ctx.dpy, ctx.root, b"reload-e2e-status")
+    ctx.libX11.XSync(ctx.dpy, 0)
+
+    # Trigger in-place reload (Super+Shift+r)
+    ctx.press_combo(0x0072, shift=True)
+
+    def proc_reexeced() -> bool:
+        if dwm_proc.poll() is not None:
+            return False
+        try:
+            args = Path(f"/proc/{orig_pid}/cmdline").read_bytes().split(b"\x00")
+        except OSError:
+            return False
+        return b"--reload" in args
+
+    ctx.wait_until(proc_reexeced, "dwm re-exec'd in-place with --reload")
+    assert dwm_proc.poll() is None and dwm_proc.pid == orig_pid, "reload must exec in-place with the same PID"
+
+    cmdline_args = [
+        a.decode("utf-8", errors="replace")
+        for a in Path(f"/proc/{orig_pid}/cmdline").read_bytes().split(b"\x00")
+        if a
+    ]
+    reload_idx = cmdline_args.index("--reload")
+    state_file = Path(cmdline_args[reload_idx + 1])
+    ctx.wait_until(lambda: not state_file.exists(), "reload state file consumed and removed")
+
+    ctx.wait_until(
+        lambda: (
+            len(ctx.get_prop_ulongs(ctx.root, ctx.net_supporting_wm_check)) > 0
+            and (cl := ctx.get_prop_ulongs(ctx.root, ctx.net_client_list))
+            and all(w in cl for w in (w_a, w_b, w_f, w_t2))
+            and ctx.get_prop_ulongs(ctx.root, ctx.net_active_window) == [w_a]
+        ),
+        "reloaded dwm restored EWMH, clients, and focus",
+    )
+
+    # Autostart scripts must not re-run on reload
+    assert len(autostart_log.read_text(encoding="utf-8").splitlines()) == autostart_lines_before, (
+        "autostart must not re-run on stateful reload"
+    )
+
+    # Verify preserved tag isolation, bar visibility, tiled order/sizes, and floating geometry
+    a_after = ctx.get_win_attrs(w_a)
+    b_after = ctx.get_win_attrs(w_b)
+    f_after = ctx.get_win_attrs(w_f)
+    t2_after = ctx.get_win_attrs(w_t2)
+    assert a_after.x == a_before.x and a_after.y == 0 and a_after.width == a_before.width
+    assert b_after.x == b_before.x and b_after.y == 0 and b_after.width == b_before.width
+    assert (f_after.x, f_after.y, f_after.width, f_after.height) == (
+        f_before.x,
+        f_before.y,
+        f_before.width,
+        f_before.height,
+    )
+    assert t2_after.x < 0, "tag-2 window must remain hidden after reload"
+
+    # Verify systray icon survived and was re-docked (never adopted as a normal client)
+    def tray_redocked() -> bool:
+        new_tray = ctx.libX11.XGetSelectionOwner(ctx.dpy, ctx.net_system_tray)
+        return (
+            new_tray != 0
+            and tray_icon not in ctx.get_prop_ulongs(ctx.root, ctx.net_client_list)
+            and ctx.get_win_attrs(tray_icon).map_state == 2
+            and ctx.get_win_attrs(new_tray).width > 1
+        )
+
+    ctx.wait_until(tray_redocked, "systray icon re-docked into new tray window")
+
+    # Switching to tag 2 reveals w_t2; toggling bar restores bar & tray at y == 0
+    ctx.press_combo(0x0032)  # Super+2
+    ctx.wait_until(lambda: ctx.get_win_attrs(w_t2).x >= 0, "Super+2 revealed w_t2 after reload")
+    ctx.press_combo(0x0066)  # Super+f -> restore bar
+    new_tray = ctx.libX11.XGetSelectionOwner(ctx.dpy, ctx.net_system_tray)
+    ctx.wait_until(
+        lambda: ctx.get_win_attrs(w_t2).y > 0 and ctx.get_win_attrs(new_tray).y == 0,
+        "bar and tray restored after reload",
+    )
+
+    for w_tmp in (tray_icon, w_t2, w_f, w_b, w_a):
+        ctx.libX11.XDestroyWindow(ctx.dpy, w_tmp)
+    ctx.libX11.XSync(ctx.dpy, 0)
+    ctx.wait_until(
+        lambda: len(ctx.get_prop_ulongs(ctx.root, ctx.net_client_list)) == 0,
+        "reload test windows cleaned up",
+    )
+    print("14. Full stateful reload (same PID, no autostart, tags, layouts, bar, float geom, focus, systray) verified")
+
+
 def run_x11_assertions(
     display_name: str,
     dwm_bin: Path,
+    dwm_proc: subprocess.Popen,
     autostart_log: Path,
     pre_dpy,
     pre_normal: int,
@@ -1072,6 +1253,7 @@ def run_x11_assertions(
         test_systray_protocol(ctx, tray_owner, w1)
         test_gtk_status_icon_popup(ctx, tray_owner)
         test_unmap_and_churn(ctx, w1, w2, w_gimp)
+        test_stateful_reload(ctx, dwm_proc, autostart_log)
     finally:
         ctx.close()
 
@@ -1205,7 +1387,7 @@ def main() -> int:
             procs.append(dwm_proc)
 
             run_x11_assertions(
-                display, dwm_bin, autostart_log,
+                display, dwm_bin, dwm_proc, autostart_log,
                 pre_dpy, pre_normal, pre_trans, pre_override,
             )
 

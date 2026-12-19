@@ -66,6 +66,7 @@ pub enum Action {
     MoveMouse,
     ResizeMouse,
     Quit,
+    Restart,
 }
 
 /// Keyboard shortcut binding.

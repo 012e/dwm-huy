@@ -528,6 +528,11 @@ impl Default for Config {
                 action: Action::KillClient,
             },
             KeyBind {
+                modifier: MODKEY | SHIFT_MASK,
+                keysym: XK_R,
+                action: Action::Restart,
+            },
+            KeyBind {
                 modifier: MODKEY,
                 keysym: XK_T,
                 action: Action::SetLayout(Some(LayoutKind::Tile)),

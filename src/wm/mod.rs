@@ -9,7 +9,14 @@ mod client;
 mod events;
 mod layout;
 mod mouse;
+mod reload;
 mod systray;
+
+pub use reload::{
+    ReloadState, SavedClient, SavedMonitor, SavedSystrayIcon, deserialize_reload_state,
+    read_and_remove_reload_state, reload_state_path, resolve_restart_program,
+    serialize_reload_state, write_reload_state,
+};
 
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
@@ -94,6 +101,7 @@ pub struct WmState {
     pub bh: i32,
     pub lrpad: i32,
     pub running: bool,
+    pub restarting: bool,
     pub numlockmask: u32,
     pub stext: String,
     pub wmatoms: WmAtoms,
@@ -316,6 +324,7 @@ impl<B: X11Backend> WindowManager<B> {
             bh,
             lrpad,
             running: true,
+            restarting: false,
             numlockmask: 0,
             stext: format!("dwm-{}", util::VERSION),
             wmatoms,
@@ -470,6 +479,10 @@ impl<B: X11Backend> WindowManager<B> {
     /// Stop background autostart and status bar threads, unmanage all clients,
     /// destroy bars/systray/wmcheckwin, and restore focus before exit.
     pub fn cleanup(&mut self) {
+        if self.state.restarting {
+            self.cleanup_for_restart();
+            return;
+        }
         self.x11.set_wake_stream(None);
         if let Some(mut worker) = self.bar_worker.take() {
             worker.stop();

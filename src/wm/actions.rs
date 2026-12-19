@@ -407,6 +407,10 @@ impl<B: X11Backend> WindowManager<B> {
             Action::MoveMouse => self.move_mouse(),
             Action::ResizeMouse => self.resize_mouse(),
             Action::Quit => self.state.running = false,
+            Action::Restart => {
+                self.state.restarting = true;
+                self.state.running = false;
+            }
         }
     }
 }
