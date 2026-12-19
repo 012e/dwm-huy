@@ -474,6 +474,7 @@ impl<B: X11Backend> WindowManager<B> {
             }
             XEvent::PropertyNotify { win, atom, state } => {
                 if self.win_to_systray_icon(win).is_some() {
+                    let mut changed = false;
                     if atom == XA_WM_NORMAL_HINTS {
                         let sh = self.x11.get_wm_normal_hints(win);
                         let mut dims = None;
@@ -486,13 +487,17 @@ impl<B: X11Backend> WindowManager<B> {
                         if let Some((w, h)) = dims {
                             self.update_systray_icon_geom(win, w, h);
                         }
-                    } else {
+                        changed = true;
+                    } else if atom == self.state.xatoms.xembed_info {
                         self.update_systray_icon_state(win, atom);
+                        changed = true;
                     }
-                    if let Some(st_mon) = self.systray_to_mon(None) {
-                        self.draw_bar(st_mon);
+                    if changed {
+                        if let Some(st_mon) = self.systray_to_mon(None) {
+                            self.draw_bar(st_mon);
+                        }
+                        self.update_systray();
                     }
-                    self.update_systray();
                     return;
                 }
                 if win == self.x11.root() && atom == XA_WM_NAME {

@@ -730,6 +730,12 @@ fn button_press_key_press_configure_request_and_property_notify() {
 fn systray_full_lifecycle_and_edge_cases() {
     let mut wm = make_wm();
     let tray_win = wm.systray_win.unwrap();
+    assert_eq!(
+        wm.x11.windows[&tray_win]
+            .cardinal_props
+            .get(&wm.netatoms.system_tray_orientation),
+        Some(&SYSTEM_TRAY_ORIENTATION_HORZ)
+    );
     let op = wm.netatoms.system_tray_op;
     let xembed_info = wm.xatoms.xembed_info;
 
@@ -775,6 +781,18 @@ fn systray_full_lifecycle_and_edge_cases() {
         data: [0, SYSTEM_TRAY_REQUEST_DOCK, 9999, 0, 0],
     });
     assert_eq!(wm.systray_icons.len(), 1);
+
+    // Unrelated PropertyNotify (e.g. _NET_WM_USER_TIME) does not trigger bar redraw or tray restack
+    wm.x11.raised_windows.clear();
+    wm.x11.draw_ops.clear();
+    let user_time_atom = dwm::x11::X11Backend::intern_atom(&mut wm.x11, "_NET_WM_USER_TIME", false);
+    wm.handle_event(XEvent::PropertyNotify {
+        win: icon1,
+        atom: user_time_atom,
+        state: 0,
+    });
+    assert!(wm.x11.raised_windows.is_empty());
+    assert!(wm.x11.draw_ops.is_empty());
 
     // _XEMBED_INFO unmap collapses tray width; remap restores it
     wm.x11.windows.get_mut(&icon1).unwrap().xembed_info = Some(vec![0, 0]);

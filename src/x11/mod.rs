@@ -150,6 +150,7 @@ pub mod consts {
     pub const XF86XK_AUDIO_RAISE_VOLUME: KeySym = 0x1008ff13;
 
     pub const SYSTEM_TRAY_REQUEST_DOCK: u64 = 0;
+    pub const SYSTEM_TRAY_ORIENTATION_HORZ: u64 = 0;
     pub const XEMBED_EMBEDDED_NOTIFY: u64 = 0;
     pub const XEMBED_WINDOW_ACTIVATE: u64 = 1;
     pub const XEMBED_WINDOW_DEACTIVATE: u64 = 2;

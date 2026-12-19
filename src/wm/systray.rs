@@ -201,7 +201,7 @@ impl<B: X11Backend> WindowManager<B> {
                 self.x11.change_prop_cardinal(
                     tw,
                     self.state.netatoms.system_tray_orientation,
-                    self.state.netatoms.system_tray_orientation_horz,
+                    SYSTEM_TRAY_ORIENTATION_HORZ,
                 );
                 self.x11.change_window_systray_attrs(
                     tw,
