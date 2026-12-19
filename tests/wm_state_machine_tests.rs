@@ -755,6 +755,13 @@ fn systray_full_lifecycle_and_edge_cases() {
     assert_eq!(wm.systray_icons.len(), 1);
     assert_eq!(wm.x11.windows[&icon1].parent, tray_win);
     assert!(wm.x11.windows[&icon1].in_save_set);
+    // Docking must not send XEMBED_MODALITY_ON (it makes GTK3 GtkPlug swallow all clicks)
+    assert!(wm.x11.sent_messages.iter().any(|m| {
+        m.win == icon1 && m.msg_type == wm.xatoms.xembed && m.data[1] == XEMBED_EMBEDDED_NOTIFY
+    }));
+    assert!(!wm.x11.sent_messages.iter().any(|m| {
+        m.win == icon1 && m.msg_type == wm.xatoms.xembed && m.data[1] == XEMBED_MODALITY_ON
+    }));
     let tray_w1 = wm.x11.windows[&tray_win].w;
     assert_eq!(tray_w1, wm.bh + 4);
 

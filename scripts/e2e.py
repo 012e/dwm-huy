@@ -53,6 +53,8 @@ class X11TestContext:
         self.net_client_list = self.intern(b"_NET_CLIENT_LIST")
         self.net_system_tray = self.intern(b"_NET_SYSTEM_TRAY_S0")
         self.net_system_tray_opcode = self.intern(b"_NET_SYSTEM_TRAY_OPCODE")
+        self.net_system_tray_orientation = self.intern(b"_NET_SYSTEM_TRAY_ORIENTATION")
+        self.net_wm_user_time = self.intern(b"_NET_WM_USER_TIME")
         self.xembed_info = self.intern(b"_XEMBED_INFO")
         self.wm_protocols = self.intern(b"WM_PROTOCOLS")
         self.wm_delete_window = self.intern(b"WM_DELETE_WINDOW")
@@ -778,6 +780,38 @@ def test_systray_protocol(ctx: X11TestContext, tray_owner: int, w1: int) -> None
     a_tray_win = ctx.get_win_attrs(tray_owner)
     assert a_tray_win.width == a_tray.width + 4, f"Duplicate dock inflated tray width: {a_tray_win.width}"
 
+    # Orientation property must be 0 (_NET_SYSTEM_TRAY_ORIENTATION_HORZ), not an atom ID
+    orient_vals = ctx.get_prop_ulongs(tray_owner, ctx.net_system_tray_orientation)
+    assert orient_vals == [0], f"Expected _NET_SYSTEM_TRAY_ORIENTATION == [0], got {orient_vals}"
+
+    # Unrelated PropertyNotify (e.g. _NET_WM_USER_TIME) must not trigger ConfigureNotify spam
+    watch_dpy = ctx.libX11.XOpenDisplay(ctx.display_name.encode("utf-8"))
+    assert watch_dpy, "Failed to open watch display"
+    try:
+        structure_notify_mask = 1 << 17
+        ctx.libX11.XSelectInput(watch_dpy, tray_icon, structure_notify_mask)
+        ctx.libX11.XSelectInput(watch_dpy, tray_owner, structure_notify_mask)
+        ctx.libX11.XSync(watch_dpy, 1)  # discard any pending startup events
+
+        user_time_val = (ctypes.c_ulong * 1)(123456)
+        ctx.libX11.XChangeProperty(
+            ctx.dpy, tray_icon, ctx.net_wm_user_time, 6, 32, 0, user_time_val, 1
+        )
+        ctx.libX11.XSync(ctx.dpy, 0)
+        time.sleep(0.08)
+        ctx.libX11.XSync(watch_dpy, 0)
+        unexpected_configures = []
+        while ctx.libX11.XPending(watch_dpy) > 0:
+            ev_pad = XEventPad()
+            ctx.libX11.XNextEvent(watch_dpy, ctypes.byref(ev_pad))
+            if ev_pad.type == 22:  # ConfigureNotify
+                unexpected_configures.append(ev_pad.type)
+        assert not unexpected_configures, (
+            f"Unrelated PropertyNotify triggered {len(unexpected_configures)} ConfigureNotify events"
+        )
+    finally:
+        ctx.libX11.XCloseDisplay(watch_dpy)
+
     # Malformed dock requests (self-reparent, root, managed client, non-32 format) must be safely ignored
     for bad_target in (tray_owner, ctx.root, w1):
         dock_tray_icon(bad_target)
@@ -832,7 +866,131 @@ def test_systray_protocol(ctx: X11TestContext, tray_owner: int, w1: int) -> None
     ctx.libX11.XDestroyWindow(ctx.dpy, tray_icon)
     ctx.libX11.XSync(ctx.dpy, 0)
     ctx.wait_until(lambda: ctx.get_win_attrs(tray_owner).width == 1, "tray collapsed after icon destruction")
-    print("12. Systray dock, duplicate guard, _XEMBED_INFO unmap/remap, ResizeRequest, multi-icon, and destroy verified")
+    print("12. Systray dock, orientation, PropertyNotify filtering, duplicate guard, _XEMBED_INFO unmap/remap, ResizeRequest, multi-icon, and destroy verified")
+
+
+def test_gtk_status_icon_popup(ctx: X11TestContext, tray_owner: int) -> None:
+    # 12b. GTK3 GtkStatusIcon reports HORIZONTAL orientation and opens its popup menu on click
+    check = subprocess.run(
+        [sys.executable, "-c", "import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk"],
+        capture_output=True,
+        text=True,
+    )
+    if check.returncode != 0:
+        print("12b. Skipping GTK3 GtkStatusIcon popup test (PyGObject/GTK3 unavailable)")
+        return
+
+    helper = """
+import json, sys, warnings
+warnings.filterwarnings("ignore")
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib
+
+icon = Gtk.StatusIcon.new_from_icon_name("dialog-information")
+icon.set_title("dwm-e2e-tray")
+icon.set_visible(True)
+
+menu = Gtk.Menu()
+item = Gtk.MenuItem(label="E2E Item")
+menu.append(item)
+menu.show_all()
+
+state = {"popup": False, "mapped": False, "button_press": False, "activate": False}
+
+def on_bp(ic, ev):
+    state["button_press"] = True
+    return False
+
+def on_act(ic):
+    state["activate"] = True
+
+def on_popup(ic, btn, t):
+    state["popup"] = True
+    menu.popup(None, None, Gtk.StatusIcon.position_menu, ic, btn, t)
+
+def on_map(w):
+    state["mapped"] = True
+    print("EVENT:" + json.dumps(state), flush=True)
+    GLib.idle_add(Gtk.main_quit)
+
+icon.connect("button-press-event", on_bp)
+icon.connect("activate", on_act)
+icon.connect("popup-menu", on_popup)
+menu.connect("map", on_map)
+
+def emit_ready():
+    if not icon.is_embedded():
+        return True
+    ok, _scr, area, orient = icon.get_geometry()
+    if not ok or area.width <= 0 or area.height <= 0:
+        return True
+    print("READY:" + json.dumps({
+        "x": area.x, "y": area.y, "w": area.width, "h": area.height, "orient": int(orient)
+    }), flush=True)
+    return False
+
+def timeout_quit():
+    print("EVENT:" + json.dumps(state), flush=True)
+    Gtk.main_quit()
+    return False
+
+GLib.timeout_add(50, emit_ready)
+GLib.timeout_add(4000, timeout_quit)
+Gtk.main()
+"""
+    env = os.environ.copy()
+    env["DISPLAY"] = ctx.display_name
+    proc = subprocess.Popen(
+        [sys.executable, "-u", "-c", helper],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        assert proc.stdout is not None
+        ready_line = ""
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            if line.startswith("READY:"):
+                ready_line = line[len("READY:"):].strip()
+                break
+        assert ready_line, f"GTK3 GtkStatusIcon failed to embed; stderr={proc.stderr.read() if proc.stderr else ''}"
+        import json
+        ready = json.loads(ready_line)
+        assert ready["orient"] == 0, f"Expected GTK_ORIENTATION_HORIZONTAL (0), got {ready['orient']}"
+
+        cx = ready["x"] + ready["w"] // 2
+        cy = ready["y"] + ready["h"] // 2
+        ctx.libXtst.XTestFakeMotionEvent(ctx.dpy, -1, cx, cy, 0)
+        ctx.libXtst.XTestFakeButtonEvent(ctx.dpy, 3, 1, 0)
+        ctx.libXtst.XTestFakeButtonEvent(ctx.dpy, 3, 0, 0)
+        ctx.libX11.XSync(ctx.dpy, 0)
+
+        out, err = proc.communicate(timeout=5)
+        event_line = ""
+        for line in out.splitlines():
+            if line.startswith("EVENT:"):
+                event_line = line[len("EVENT:"):].strip()
+        assert event_line, f"Missing EVENT line from GTK3 helper; stdout={out!r} stderr={err!r}"
+        ev = json.loads(event_line)
+        assert ev["button_press"] and ev["popup"] and ev["mapped"], (
+            f"GTK3 GtkStatusIcon click failed: {ev} stderr={err!r}"
+        )
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        ctx.wait_until(lambda: ctx.get_win_attrs(tray_owner).width == 1, "tray collapsed after GTK3 icon exit")
+    print("12b. GTK3 GtkStatusIcon horizontal orientation, right-click, and popup menu map verified")
 
 
 def test_unmap_and_churn(ctx: X11TestContext, w1: int, w2: int, w_gimp: int) -> None:
@@ -912,6 +1070,7 @@ def run_x11_assertions(
         test_pointer_move_and_resize(ctx, w_gimp)
         test_status_bar_text(ctx)
         test_systray_protocol(ctx, tray_owner, w1)
+        test_gtk_status_icon_popup(ctx, tray_owner)
         test_unmap_and_churn(ctx, w1, w2, w_gimp)
     finally:
         ctx.close()

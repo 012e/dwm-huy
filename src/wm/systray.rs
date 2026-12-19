@@ -145,7 +145,6 @@ impl<B: X11Backend> WindowManager<B> {
             XEMBED_EMBEDDED_NOTIFY,
             XEMBED_FOCUS_IN,
             XEMBED_WINDOW_ACTIVATE,
-            XEMBED_MODALITY_ON,
         ] {
             self.send_event(
                 icon_win,
