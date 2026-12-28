@@ -5,6 +5,7 @@
 pub mod autostart;
 pub mod bar;
 pub mod config;
+pub mod osd;
 pub mod pure;
 pub mod types;
 pub mod util;

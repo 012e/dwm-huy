@@ -10,7 +10,7 @@ pub use dwm_theme::{
 
 use crate::autostart::AutostartConfig;
 use crate::types::{
-    Action, ButtonBind, ClickTarget, FloatGeom, KeyBind, LayoutKind, Rule, Scratchpad,
+    Action, ButtonBind, ClickTarget, FloatGeom, KeyBind, LayoutKind, OsdAction, Rule, Scratchpad,
 };
 use crate::x11::KeySym;
 use crate::x11::consts::*;
@@ -373,11 +373,6 @@ impl Default for Config {
 
         let rofidrun = svec(&["rofi", "-matching", "fuzzy", "-show", "drun"]);
         let termcmd = svec(&["ghosttmux"]);
-        let volumeup = svec(&["volume", "up"]);
-        let volumedown = svec(&["volume", "down"]);
-        let mutetoggle = svec(&["volume", "toggle"]);
-        let brightnessup = svec(&["brightness", "up"]);
-        let brightnessdown = svec(&["brightness", "down"]);
         let copyqcmd = svec(&["copyq", "toggle"]);
         let ocr = svec(&["ocr-select"]);
         let screenshot = svec(&["capture-menu"]);
@@ -392,27 +387,27 @@ impl Default for Config {
             KeyBind {
                 modifier: 0,
                 keysym: XF86XK_AUDIO_MUTE,
-                action: spawn(mutetoggle),
+                action: Action::Osd(OsdAction::VolumeMuteToggle),
             },
             KeyBind {
                 modifier: 0,
                 keysym: XF86XK_AUDIO_LOWER_VOLUME,
-                action: spawn(volumedown),
+                action: Action::Osd(OsdAction::VolumeDown(5)),
             },
             KeyBind {
                 modifier: 0,
                 keysym: XF86XK_AUDIO_RAISE_VOLUME,
-                action: spawn(volumeup),
+                action: Action::Osd(OsdAction::VolumeUp(5)),
             },
             KeyBind {
                 modifier: 0,
                 keysym: XF86XK_MON_BRIGHTNESS_DOWN,
-                action: spawn(brightnessdown),
+                action: Action::Osd(OsdAction::BrightnessDown(10)),
             },
             KeyBind {
                 modifier: 0,
                 keysym: XF86XK_MON_BRIGHTNESS_UP,
-                action: spawn(brightnessup),
+                action: Action::Osd(OsdAction::BrightnessUp(10)),
             },
             KeyBind {
                 modifier: MODKEY,

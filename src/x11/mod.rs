@@ -568,4 +568,5 @@ pub trait X11Backend {
     // Process spawning
     fn spawn(&mut self, argv: &[String]);
     fn spawn_wait(&mut self, argv: &[String]) -> i32;
+    fn run_osd(&mut self, action: crate::types::OsdAction);
 }

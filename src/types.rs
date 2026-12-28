@@ -41,10 +41,21 @@ pub enum ClickTarget {
     RootWin,
 }
 
+/// Desktop setting adjustment executed via `conf` with an OSD progress-bar notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OsdAction {
+    VolumeUp(u8),
+    VolumeDown(u8),
+    VolumeMuteToggle,
+    BrightnessUp(u8),
+    BrightnessDown(u8),
+}
+
 /// Window manager actions triggered by keybinds, mouse buttons, or internal operations.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Spawn { cmd: Vec<String>, is_dmenu: bool },
+    Osd(OsdAction),
     ToggleScratch(usize),
     FocusStack(i32),
     IncNmaster(i32),

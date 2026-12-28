@@ -38,6 +38,9 @@ impl<B: X11Backend> WindowManager<B> {
                 };
                 self.x11.spawn(&final_cmd);
             }
+            Action::Osd(osd) => {
+                self.x11.run_osd(osd);
+            }
             Action::ToggleScratch(idx) => {
                 if idx >= self.state.cfg.scratchpads.len() {
                     return;

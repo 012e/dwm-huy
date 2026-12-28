@@ -1477,6 +1477,10 @@ impl X11Backend for X11rbBackend {
     fn spawn_wait(&mut self, argv: &[String]) -> i32 {
         util::spawn_wait(argv)
     }
+
+    fn run_osd(&mut self, action: crate::types::OsdAction) {
+        crate::osd::trigger(action);
+    }
 }
 
 impl Drop for X11rbBackend {

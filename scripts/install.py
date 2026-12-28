@@ -170,9 +170,6 @@ def main() -> int:
         "dmenu_path",
         "dmenu_run",
         "ghosttmux",
-        "remapkey",
-        "volume",
-        "brightness",
     ]
     man_names = ["dwm.1", "dmenu.1", "stest.1"]
 
@@ -210,9 +207,6 @@ def main() -> int:
         REPO_ROOT / "bin" / "dmenu" / "sh" / "dmenu_path",
         REPO_ROOT / "bin" / "dmenu" / "sh" / "dmenu_run",
         REPO_ROOT / "bin" / "ghosttmux",
-        REPO_ROOT / "bin" / "remapkey",
-        REPO_ROOT / "bin" / "volume",
-        REPO_ROOT / "bin" / "brightness",
     ]
 
     for src in install_sources:

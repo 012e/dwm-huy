@@ -49,10 +49,22 @@ def play_disconnected_sound() -> None:
 
 def remap_keyboard() -> None:
     _reap_finished_procs()
-    try:
-        _pending_procs.append(subprocess.Popen(["remapkey"]))
-    except OSError:
-        logger.exception("Failed to run remapkey")
+    for cmd in (
+        [
+            "conf",
+            "input",
+            "keyboard",
+            "options",
+            "set",
+            "caps:swapescape",
+            "altwin:swap_lalt_lwin",
+        ],
+        ["conf", "input", "keyboard", "repeat", "set", "150", "40"],
+    ):
+        try:
+            _pending_procs.append(subprocess.Popen(cmd))
+        except OSError:
+            logger.exception("Failed to run %s", " ".join(cmd))
 
 
 def is_keyboard_input_device(device: pyudev.Device) -> bool:

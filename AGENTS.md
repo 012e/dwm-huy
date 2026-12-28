@@ -15,7 +15,7 @@ Guidelines for coding agents working in `dwm-huy`.
   - `bin/capture-menu` (edition 2024): X11 screenshot/capture overlay with arrow annotation, OCR, and QR scanning; depends on root `dwm` crate.
   - `bin/ocr-select` (edition 2024): X11 fullscreen OCR overlay with interactive text selection; depends on root `dwm` crate.
   - `bin/tpop` (edition 2021): Per-window persistent tmux popup session manager.
-  - Helper shell scripts: `bin/brightness`, `bin/ghosttmux`, `bin/remapkey`, `bin/volume`.
+  - Helper shell scripts: `bin/ghosttmux`.
 - `autostart/`: Autostart assets (wallpapers, sounds, `play-sound-on-connect.py`); symlinked to `~/.local/share/dwm` on install.
 - `scripts/`: Python automation for e2e tests (`e2e.py`), benchmarks (`bench_startup.py`), nested X11 sessions (`spawn.py`), installation (`install.py`), and release patching.
 - `patches/`: Historical reference patches from the original C `dwm` setup (not actively applied).

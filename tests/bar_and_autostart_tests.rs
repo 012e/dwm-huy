@@ -548,7 +548,7 @@ fn autostart_default_config_matches_original_script() {
     assert!(cfg.enable_builtin);
     assert!(cfg.enable_bar);
     assert_eq!(cfg.delayed_wait, Duration::from_secs(3));
-    assert!(cfg.immediate_cmds.contains(&vec!["remapkey".into()]));
+    assert!(!cfg.immediate_cmds.contains(&vec!["remapkey".into()]));
     assert!(cfg.immediate_cmds.contains(&vec![
         "xset".into(),
         "dpms".into(),
@@ -557,17 +557,27 @@ fn autostart_default_config_matches_original_script() {
         "300".into()
     ]));
     assert!(cfg.immediate_cmds.contains(&vec![
-        "xset".into(),
-        "r".into(),
-        "rate".into(),
+        "conf".into(),
+        "input".into(),
+        "keyboard".into(),
+        "repeat".into(),
+        "set".into(),
         "150".into(),
-        "40".into()
+        "40".into(),
     ]));
     assert!(cfg.immediate_cmds.contains(&vec!["firefox".into()]));
     assert_eq!(
         cfg.chained_cmds,
         vec![(
-            vec!["remapkey".into()],
+            vec![
+                "conf".into(),
+                "input".into(),
+                "keyboard".into(),
+                "options".into(),
+                "set".into(),
+                "caps:swapescape".into(),
+                "altwin:swap_lalt_lwin".into(),
+            ],
             vec!["ibus-daemon".into(), "-rdx".into()]
         )]
     );
@@ -652,22 +662,26 @@ impl CommandRunner for MockRunner {
 
 #[test]
 fn chained_commands_logic() {
+    let first_cmd = vec![
+        "conf".to_string(),
+        "input".to_string(),
+        "keyboard".to_string(),
+        "options".to_string(),
+        "set".to_string(),
+        "caps:swapescape".to_string(),
+        "altwin:swap_lalt_lwin".to_string(),
+    ];
+    let second_cmd = vec!["ibus-daemon".to_string(), "-rdx".to_string()];
+
     // First succeeds -> second is spawned detached
     let mut runner_ok = MockRunner {
         wait_results: VecDeque::from([true]),
         waited: Vec::new(),
         detached: Vec::new(),
     };
-    run_chained_command(
-        &mut runner_ok,
-        &["remapkey".into()],
-        &["ibus-daemon".into(), "-rdx".into()],
-    );
-    assert_eq!(runner_ok.waited, vec![vec!["remapkey".to_string()]]);
-    assert_eq!(
-        runner_ok.detached,
-        vec![vec!["ibus-daemon".to_string(), "-rdx".to_string()]]
-    );
+    run_chained_command(&mut runner_ok, &first_cmd, &second_cmd);
+    assert_eq!(runner_ok.waited, vec![first_cmd.clone()]);
+    assert_eq!(runner_ok.detached, vec![second_cmd.clone()]);
 
     // First fails -> second is NOT spawned
     let mut runner_fail = MockRunner {
@@ -675,12 +689,8 @@ fn chained_commands_logic() {
         waited: Vec::new(),
         detached: Vec::new(),
     };
-    run_chained_command(
-        &mut runner_fail,
-        &["remapkey".into()],
-        &["ibus-daemon".into(), "-rdx".into()],
-    );
-    assert_eq!(runner_fail.waited, vec![vec!["remapkey".to_string()]]);
+    run_chained_command(&mut runner_fail, &first_cmd, &second_cmd);
+    assert_eq!(runner_fail.waited, vec![first_cmd]);
     assert!(runner_fail.detached.is_empty());
 }
 

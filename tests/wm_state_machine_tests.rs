@@ -1,7 +1,7 @@
 //! Exhaustive unit tests for the `WindowManager` state machine using `MockBackend`.
 
 use dwm::config::Config;
-use dwm::types::{Action, LayoutKind};
+use dwm::types::{Action, LayoutKind, OsdAction};
 use dwm::util;
 use dwm::wm::WindowManager;
 use dwm::x11::consts::*;
@@ -908,4 +908,30 @@ fn dmenu_spawn_run_loop_quit_and_cleanup() {
     assert!(!wm.x11.windows.contains_key(&wmcheck));
     assert_eq!(wm.x11.input_focus, POINTER_ROOT);
     assert!(wm.x11.grabbed_keys.is_empty());
+}
+
+#[test]
+fn default_media_and_brightness_keybindings_use_osd_actions() {
+    let cfg = Config::default();
+    let expected = [
+        (XF86XK_AUDIO_MUTE, OsdAction::VolumeMuteToggle),
+        (XF86XK_AUDIO_LOWER_VOLUME, OsdAction::VolumeDown(5)),
+        (XF86XK_AUDIO_RAISE_VOLUME, OsdAction::VolumeUp(5)),
+        (XF86XK_MON_BRIGHTNESS_DOWN, OsdAction::BrightnessDown(10)),
+        (XF86XK_MON_BRIGHTNESS_UP, OsdAction::BrightnessUp(10)),
+    ];
+
+    for (keysym, expected_osd) in expected {
+        let kb = cfg
+            .keys
+            .iter()
+            .find(|k| k.modifier == 0 && k.keysym == keysym)
+            .unwrap_or_else(|| panic!("missing keybinding for keysym {keysym:#x}"));
+        assert_eq!(kb.action, Action::Osd(expected_osd));
+    }
+
+    let mut wm = make_wm();
+    wm.run_action(Action::Osd(OsdAction::VolumeUp(5)), None);
+    assert_eq!(wm.x11.osd_actions, vec![OsdAction::VolumeUp(5)]);
+    wm.cleanup();
 }

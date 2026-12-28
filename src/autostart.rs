@@ -45,12 +45,22 @@ impl Default for AutostartConfig {
             enable_bar: true,
             bar: BarConfig::default(),
             immediate_cmds: vec![
-                svec(&["remapkey"]),
                 svec(&["xset", "dpms", "0", "0", "300"]),
-                svec(&["xset", "r", "rate", "150", "40"]),
+                svec(&["conf", "input", "keyboard", "repeat", "set", "150", "40"]),
                 svec(&["firefox"]),
             ],
-            chained_cmds: vec![(svec(&["remapkey"]), svec(&["ibus-daemon", "-rdx"]))],
+            chained_cmds: vec![(
+                svec(&[
+                    "conf",
+                    "input",
+                    "keyboard",
+                    "options",
+                    "set",
+                    "caps:swapescape",
+                    "altwin:swap_lalt_lwin",
+                ]),
+                svec(&["ibus-daemon", "-rdx"]),
+            )],
             xresources_rel_path: Some(".config/Xresources.d/main.Xresources".to_string()),
             wallpaper_subdir: Some("wallpaper-dark".to_string()),
             delayed_wait: Duration::from_secs(3),
@@ -204,7 +214,7 @@ pub fn launch_builtin_autostart(
         runner.spawn_detached(&cmd);
     }
 
-    // 2. Chained commands (e.g. remapkey && ibus-daemon -rdx)
+    // 2. Chained commands (e.g. conf input keyboard options set ... && ibus-daemon -rdx)
     for (first, second) in cfg.chained_cmds.clone() {
         let stop_flag = Arc::clone(&stop);
         threads.push(thread::spawn(move || {
