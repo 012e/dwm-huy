@@ -131,6 +131,7 @@ pub struct MockBackend {
     pub raised_windows: Vec<Window>,
     pub spawned_cmds: Vec<Vec<String>>,
     pub spawn_wait_cmds: Vec<Vec<String>>,
+    pub osd_actions: Vec<crate::types::OsdAction>,
     pub draw_ops: Vec<DrawOp>,
     pub active_scheme: ColorSchemeId,
     pub error_handler_mode: ErrorHandlerMode,
@@ -211,6 +212,7 @@ impl MockBackend {
             raised_windows: Vec::new(),
             spawned_cmds: Vec::new(),
             spawn_wait_cmds: Vec::new(),
+            osd_actions: Vec::new(),
             draw_ops: Vec::new(),
             active_scheme: ColorSchemeId::Norm,
             error_handler_mode: ErrorHandlerMode::Normal,
@@ -843,5 +845,9 @@ impl X11Backend for MockBackend {
     fn spawn_wait(&mut self, argv: &[String]) -> i32 {
         self.spawn_wait_cmds.push(argv.to_vec());
         0
+    }
+
+    fn run_osd(&mut self, action: crate::types::OsdAction) {
+        self.osd_actions.push(action);
     }
 }
